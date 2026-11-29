@@ -1,6 +1,6 @@
 # CampusFest Growth Center (RISA Labs Growth APM, Part 2, Challenge A)
 
-Advait Pathak, IIT (BHU) Varanasi
+Chaudhari Jenishkumar, IIT (BHU) Varanasi
 
 A working command centre for growing **actual attendance** at CampusFest. It covers four jobs:
 - **Measure:** the full funnel, KPIs per campaign, targets vs actuals, budget, and projections.
