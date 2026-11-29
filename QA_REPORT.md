@@ -32,7 +32,7 @@ The test suite initially had one failure: the SQL tool's read-only SQLite URI di
 
 ## Hosted checks pending
 
-- Did not call or modify the existing live Render service. No Render, Groq or external database credentials were supplied.
+- Made a read-only request to the existing live Render URL; it returned HTTP 200 with 7 campaigns and 1,562 registrations, but still reports `provider=gemini`. That response is the old app, so the new pushed commit has not reached the live service yet. No Render settings or live data were modified.
 - The Postgres adapter is included but was not exercised against a live Postgres instance. Set a free-tier provider connection URL in Render's `DATABASE_URL` and test a write/restart cycle to verify persistence on that account.
 - Set a long random `APP_ADMIN_TOKEN` in Render before dashboard edits; Render write requests fail closed until it is configured. Set `GROQ_API_KEY` to enable full AI chat; rules mode remains available without it.
 - Responsive layout changes were reviewed in source but were not browser-checked at 1440, 1280, 1024, 768 and 390 px. A live redeploy and post-deploy verification remain unavailable without hosted access.
