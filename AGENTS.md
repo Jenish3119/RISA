@@ -1,6 +1,6 @@
 # AGENTS.md — Handoff brief for Codex (RISA Labs APM take-home)
 
-You are taking over as Advait's assistant on this repo. Read this whole file before changing anything.
+You are taking over as Jenishkumar's assistant on this repo. Read this whole file before changing anything.
 
 ## 1. Context
 - Assignment: RISA Labs APM take-home, **Challenge A: grow CampusFest attendees**. City chosen: **Bengaluru** (AISHE 2021–22: Bengaluru Urban has 1,106 colleges, #1 in India).
@@ -77,4 +77,4 @@ Sections: one-line pitch; live link; 3 screenshots (overview, campaigns, chatbot
 - `QA_REPORT.md` lists each check in section 5 with pass/fail and what was fixed.
 - All P0 done, most P1 done, tests green, no console errors at all 5 widths.
 - Live site redeployed and re-checked after the last commit.
-- Summarise for Advait at the end: what changed, what's left, any decision he needs to make.
+- Summarise for Jenishkumar at the end: what changed, what's left, any decision he needs to make.
