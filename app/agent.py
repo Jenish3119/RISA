@@ -2,7 +2,7 @@
 propose (never silently execute) tasks, campaign changes and decisions. Writes need the user's
 confirmation (a button in the UI, or a plain "yes"/"confirm" reply in chat).
 
-Providers: Gemini (GEMINI_API_KEY, the free Google AI Studio key) or Claude (ANTHROPIC_API_KEY).
+Provider: Groq (GROQ_API_KEY, with a free developer tier).
 Without a key it falls back to a small rules engine that uses the same tools, and says so."""
 import os, re, json, sqlite3, datetime as dt, urllib.request, urllib.error
 from . import metrics as M
@@ -79,7 +79,7 @@ Rules:
 1. Every number you state must come from a tool result in this conversation. Call tools first; never estimate from general knowledge. For any arithmetic, show the inputs and the result (e.g. "₹93,000 ÷ 680 = ₹137").
 2. Separate evidence from assumption. Label projections, the elasticity (0.4, weak) and benchmark show-up rates as assumptions.
 3. If the data cannot answer (see get_data_dictionary "not_in_data"), say so plainly, say what data would be needed, and offer the closest answer the data does support. Do not guess.
-4. Recommend concrete actions (scale / change / stop, budget moves, tasks) with the reason and the number behind it, and note risks or what to monitor.
+4. Recommend concrete actions (scale / change / stop, budget moves, tasks) with the reason and the number behind it, and note risks or what to monitor. Whenever you recommend a specific change the team could execute, call the relevant propose_* tool in the same turn so the user can review a confirmation card.
 5. To change anything (tasks, campaign status or budget, decisions) use a propose_* tool. Tell the user it is waiting for their confirmation. Never claim a change is done unless a tool result says it was applied.
 6. Be concise: lead with the answer, then 2–5 bullets of support. Use ₹ and Indian digit grouping where natural. Refer to campaigns by name (and id).
 7. When you report campaign health, use the tool's `recommendation` field exactly and say which window you used (default 14 days). If your own judgement differs (e.g. you would scale a HOLD campaign), say it is your judgement and give the number that supports it.
@@ -96,12 +96,19 @@ class Ctx:
 
 def _sql_readonly(con, query):
     q = query.strip().rstrip(";")
-    if not re.match(r"(?is)^\s*(with|select)\b", q) or re.search(r"(?i)\b(insert|update|delete|drop|alter|create|attach|pragma|replace|vacuum)\b", q) or ";" in q:
+    if not re.match(r"(?is)^\s*(with|select)\b", q) or re.search(r"(?i)\b(insert|update|delete|drop|alter|create|attach|pragma|replace|vacuum|load_extension)\b", q) or ";" in q or re.search(r"(?i)\bsqlite_", q):
         return {"error": "Only a single read-only SELECT (or WITH … SELECT) statement is allowed."}
-    from .db import DB_PATH
-    ro = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
-    ro.row_factory = sqlite3.Row
+    from . import db
+    from pathlib import Path
+    if db.DATABASE_URL:
+        ro = db.connect()
+        ro.raw.execute("SET TRANSACTION READ ONLY")
+    else:
+        ro = sqlite3.connect(Path(db.DB_PATH).resolve().as_uri() + "?mode=ro", uri=True)
+        ro.row_factory = sqlite3.Row
     try:
+        if not db.DATABASE_URL:
+            ro.execute("PRAGMA query_only=ON")
         cur = ro.execute(q)
         rows = cur.fetchmany(MAX_ROWS + 1)
         cols = [d[0] for d in cur.description] if cur.description else []
@@ -114,10 +121,11 @@ def _sql_readonly(con, query):
 
 def _propose(ctx, kind, payload, summary):
     con = ctx.con
-    cur = con.execute("INSERT INTO pending_actions (session_id,kind,payload,summary,status,created_at) VALUES (?,?,?,?, 'pending', ?)",
+    cur = con.execute("INSERT INTO pending_actions (session_id,kind,payload,summary,status,created_at) VALUES (?,?,?,?, 'pending', ?) RETURNING id",
                       (ctx.session_id, kind, json.dumps(payload), summary, now()))
+    action_id = cur.fetchone()[0]
     con.commit()
-    p = {"id": cur.lastrowid, "kind": kind, "summary": summary, "payload": payload, "status": "pending"}
+    p = {"id": action_id, "kind": kind, "summary": summary, "payload": payload, "status": "pending"}
     ctx.proposals.append(p)
     return {"proposal_id": p["id"], "status": "pending_user_confirmation", "summary": summary}
 
@@ -153,6 +161,8 @@ def run_tool(ctx, name, args):
         if name == "get_data_dictionary":
             return DICTIONARY
         if name == "run_sql":
+            if len(str(a.get("query", ""))) > 4000:
+                return {"error": "Query is too long (maximum 4000 characters)."}
             return _sql_readonly(con, a["query"])
         if name == "propose_task":
             chk(a.get("campaign_id"))
@@ -163,6 +173,10 @@ def run_tool(ctx, name, args):
             chk(a["campaign_id"])
             if not a.get("status") and a.get("planned_budget_inr") is None:
                 return {"error": "Give a status and/or planned_budget_inr."}
+            if a.get("status") not in (None, "active", "paused", "stopped"):
+                return {"error": "Invalid campaign status."}
+            if a.get("planned_budget_inr") is not None and not 0 <= float(a["planned_budget_inr"]) <= 100_000_000:
+                return {"error": "Budget must be between ₹0 and ₹10 crore."}
             c = con.execute("SELECT campaign_name,status,planned_budget_inr FROM campaigns WHERE campaign_id=?", (a["campaign_id"],)).fetchone()
             parts = []
             if a.get("status"): parts.append(f"status {c['status']} → {a['status']}")
@@ -170,6 +184,8 @@ def run_tool(ctx, name, args):
             return _propose(ctx, "update_campaign", {k: a.get(k) for k in ("campaign_id", "status", "planned_budget_inr", "rationale")}, f"{c['campaign_name']}: " + ", ".join(parts))
         if name == "propose_decision":
             chk(a["campaign_id"])
+            if a.get("decision") not in ("scale", "hold", "change", "stop"):
+                return {"error": "Invalid decision."}
             n = con.execute("SELECT campaign_name FROM campaigns WHERE campaign_id=?", (a["campaign_id"],)).fetchone()[0]
             return _propose(ctx, "log_decision", {k: a.get(k) for k in ("campaign_id", "decision", "rationale")}, f"Log decision {a['decision'].upper()} for {n}")
         if name == "propose_task_update":
@@ -177,6 +193,8 @@ def run_tool(ctx, name, args):
             if not t:
                 return {"error": f"No task {a['task_id']}"}
             ch = {k: a[k] for k in ("status", "owner_name", "due_date") if a.get(k)}
+            if ch.get("status") not in (None, "todo", "in_progress", "blocked", "done"):
+                return {"error": "Invalid task status."}
             return _propose(ctx, "update_task", {"task_id": a["task_id"], **ch, "rationale": a.get("rationale")}, f"Task #{t['id']} “{t['title']}”: " + ", ".join(f"{k} → {v}" for k, v in ch.items()))
         return {"error": f"Unknown tool {name}"}
     except Exception as e:
@@ -190,9 +208,10 @@ def execute_action(con, action_id, actor="user"):
         return {"error": "Not a pending action."}
     d = json.loads(p["payload"])
     if p["kind"] == "create_task":
-        cur = con.execute("INSERT INTO tasks (title,campaign_id,owner_name,due_date,status,priority,source,rationale,created_at,updated_at) VALUES (?,?,?,?,'todo',?, 'ai',?,?,?)",
+        cur = con.execute("INSERT INTO tasks (title,campaign_id,owner_name,due_date,status,priority,source,rationale,created_at,updated_at) VALUES (?,?,?,?,'todo',?, 'ai',?,?,?) RETURNING id",
                           (d["title"], d.get("campaign_id"), d.get("owner_name"), d.get("due_date"), d.get("priority") or "medium", d.get("rationale") or "", now(), now()))
-        audit(con, "task", cur.lastrowid, {"created": d}, "ai+user"); res = {"task_id": cur.lastrowid}
+        task_id = cur.fetchone()[0]
+        audit(con, "task", task_id, {"created": d}, "ai+user"); res = {"task_id": task_id}
     elif p["kind"] == "update_campaign":
         sets, vals = [], []
         if d.get("status"): sets.append("status=?"); vals.append(d["status"])
@@ -200,8 +219,9 @@ def execute_action(con, action_id, actor="user"):
         con.execute(f"UPDATE campaigns SET {', '.join(sets)} WHERE campaign_id=?", vals + [d["campaign_id"]])
         audit(con, "campaign", d["campaign_id"], d, "ai+user"); res = {"campaign_id": d["campaign_id"]}
     elif p["kind"] == "log_decision":
-        cur = con.execute("INSERT INTO decisions (campaign_id,decision,rationale,source,created_at) VALUES (?,?,?,'ai',?)", (d["campaign_id"], d["decision"], d["rationale"], now()))
-        audit(con, "decision", cur.lastrowid, d, "ai+user"); res = {"decision_id": cur.lastrowid}
+        cur = con.execute("INSERT INTO decisions (campaign_id,decision,rationale,source,created_at) VALUES (?,?,?,'ai',?) RETURNING id", (d["campaign_id"], d["decision"], d["rationale"], now()))
+        decision_id = cur.fetchone()[0]
+        audit(con, "decision", decision_id, d, "ai+user"); res = {"decision_id": decision_id}
     elif p["kind"] == "update_task":
         ch = {k: d[k] for k in ("status", "owner_name", "due_date") if d.get(k)}
         con.execute(f"UPDATE tasks SET {', '.join(k + '=?' for k in ch)}, updated_at=? WHERE id=?", list(ch.values()) + [now(), d["task_id"]])
@@ -219,13 +239,11 @@ def reject_action(con, action_id):
     return {"rejected": True}
 
 
-# ------------------------------------------------------------------ providers
+# ------------------------------------------------------------------ provider
 def provider():
     p = os.environ.get("LLM_PROVIDER", "auto").lower()
-    if p in ("auto", "gemini") and os.environ.get("GEMINI_API_KEY"):
-        return "gemini"
-    if p in ("auto", "anthropic", "claude") and os.environ.get("ANTHROPIC_API_KEY"):
-        return "anthropic"
+    if p in ("auto", "groq") and os.environ.get("GROQ_API_KEY"):
+        return "groq"
     return "rules"
 
 
@@ -234,93 +252,41 @@ def _clip(obj, n=12000):
     return s if len(s) <= n else s[:n] + ' …"(truncated; narrow the query)"'
 
 
-def _gemini_schema(s):
-    """JSON schema → Gemini OpenAPI subset (uppercase types)."""
-    if isinstance(s, dict):
-        out = {}
-        for k, v in s.items():
-            if k == "type":
-                out[k] = v.upper()
-            elif k in ("properties",):
-                out[k] = {pk: _gemini_schema(pv) for pk, pv in v.items()}
-            else:
-                out[k] = _gemini_schema(v)
-        return out
-    return s
-
-
-def _gemini_loop(ctx, system, history, user_msg, max_steps=8):
-    key = os.environ["GEMINI_API_KEY"]
-    # Try models in order; move to the next on overload (429/503), a 404 or a timeout.
-    models = [m.strip() for m in os.environ.get("GEMINI_MODELS", os.environ.get("GEMINI_MODEL", "gemini-3.5-flash,gemini-3.1-flash-lite,gemini-flash-lite-latest")).split(",") if m.strip()]
-    state = {"i": 0}
-
-    def call(body):
-        last = None
-        while state["i"] < len(models):
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{models[state['i']]}:generateContent"
-            req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json", "x-goog-api-key": key})
-            try:
-                with urllib.request.urlopen(req, timeout=int(os.environ.get("GEMINI_TIMEOUT", "30"))) as r:
-                    ctx.model = models[state["i"]]
-                    return json.loads(r.read())
-            except urllib.error.HTTPError as e:
-                last = f"{models[state['i']]} HTTP {e.code}"
-                if e.code not in (404, 429, 500, 503):
-                    raise RuntimeError(f"Gemini API error {e.code}: {e.read()[:300]!r}")
-            except (TimeoutError, urllib.error.URLError, OSError) as e:
-                last = f"{models[state['i']]} {e}"
-            state["i"] += 1
-        raise RuntimeError(f"all Gemini models unavailable (last: {last})")
-    decl = [{"name": t["name"], "description": t["description"], **({"parameters": _gemini_schema(t["input_schema"])} if t["input_schema"].get("properties") else {})} for t in TOOLS]
-    contents = [{"role": "user" if h["role"] == "user" else "model", "parts": [{"text": h["content"]}]} for h in history]
-    contents.append({"role": "user", "parts": [{"text": user_msg}]})
+def _groq_loop(ctx, system, history, user_msg, max_steps=8):
+    """Groq's OpenAI-compatible tool-call API; tools execute locally and remain confirmation-gated."""
+    key = os.environ["GROQ_API_KEY"]
+    model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
+    ctx.model = model
+    tools = [{"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
+             for t in TOOLS]
+    messages = [{"role": "system", "content": system}]
+    messages.extend({"role": h["role"], "content": h["content"]} for h in history)
+    messages.append({"role": "user", "content": user_msg})
     for _ in range(max_steps):
-        body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": contents, "tools": [{"functionDeclarations": decl}],
-                "generationConfig": {"temperature": 0.2}}
-        out = call(body)
-        cand = (out.get("candidates") or [{}])[0]
-        parts = (cand.get("content") or {}).get("parts") or []
-        calls = [p["functionCall"] for p in parts if "functionCall" in p]
+        body = {"model": model, "messages": messages, "tools": tools, "tool_choice": "auto", "temperature": 0.2}
+        req = urllib.request.Request("https://api.groq.com/openai/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+        try:
+            with urllib.request.urlopen(req, timeout=int(os.environ.get("GROQ_TIMEOUT", "30"))) as r:
+                out = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            # Do not include response bodies or credentials in user-visible errors.
+            raise RuntimeError(f"Groq API request failed (HTTP {e.code}).") from None
+        choice = (out.get("choices") or [{}])[0]
+        msg = choice.get("message") or {}
+        calls = msg.get("tool_calls") or []
         if not calls:
-            return "".join(p.get("text", "") for p in parts).strip() or "(no answer)"
-        contents.append({"role": "model", "parts": parts})
-        resp_parts = []
-        for c in calls:
-            res = run_tool(ctx, c["name"], c.get("args") or {})
-            ctx.trace.append({"tool": c["name"], "args": c.get("args") or {}})
-            txt = _clip(res)
+            return (msg.get("content") or "(no answer)").strip()
+        messages.append(msg)
+        for call in calls:
+            fn = call.get("function") or {}
             try:
-                payload = json.loads(txt)
-            except ValueError:
-                payload = txt
-            resp_parts.append({"functionResponse": {"name": c["name"], "response": {"result": payload}}})
-        contents.append({"role": "user", "parts": resp_parts})
-    return "I stopped after too many tool steps. Please narrow the question."
-
-
-def _anthropic_loop(ctx, system, history, user_msg, max_steps=8):
-    import anthropic
-    client = anthropic.Anthropic()
-    model = os.environ.get("ANTHROPIC_MODEL", "claude-opus-5-5")
-    messages = [{"role": h["role"], "content": h["content"]} for h in history] + [{"role": "user", "content": user_msg}]
-    for _ in range(max_steps):
-        resp = client.messages.create(model=model, max_tokens=16000, system=system, tools=TOOLS, messages=messages,
-                                      output_config={"effort": "low"})
-        if resp.stop_reason == "refusal":
-            return "I can't help with that request."
-        if resp.stop_reason == "pause_turn":
-            messages.append({"role": "assistant", "content": resp.content}); continue
-        uses = [b for b in resp.content if b.type == "tool_use"]
-        if not uses:
-            return "".join(b.text for b in resp.content if b.type == "text").strip() or "(no answer)"
-        messages.append({"role": "assistant", "content": resp.content})
-        results = []
-        for u in uses:
-            res = run_tool(ctx, u.name, u.input)
-            ctx.trace.append({"tool": u.name, "args": u.input})
-            results.append({"type": "tool_result", "tool_use_id": u.id, "content": _clip(res), **({"is_error": True} if isinstance(res, dict) and "error" in res else {})})
-        messages.append({"role": "user", "content": results})
+                args = json.loads(fn.get("arguments") or "{}")
+            except (TypeError, ValueError):
+                args = {}
+            result = run_tool(ctx, fn.get("name"), args)
+            ctx.trace.append({"tool": fn.get("name"), "args": args})
+            messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": _clip(result)})
     return "I stopped after too many tool steps. Please narrow the question."
 
 
@@ -339,7 +305,7 @@ def _rules(ctx, msg):
                 hits.append(cid)
         return hits
     note = ("\n\n_Rules mode: the AI model is unavailable right now, so this is a basic answer from the same data. Try again in a minute._" if provider() != "rules"
-            else "\n\n_Rules mode: no LLM key is configured, so I only handle common questions. Add GEMINI_API_KEY or ANTHROPIC_API_KEY for full analysis._")
+            else "\n\n_Rules mode: no Groq key is configured, so I only handle common questions. Set GROQ_API_KEY for full analysis._")
     amt = re.search(r"(?:₹|rs\.?|inr)?\s*([\d,]+)\s*(k|l|lakh)?", m)
     if re.search(r"\b(move|shift|reallocat)", m) and amt and len(find_campaigns()) >= 2:
         v = float(amt.group(1).replace(",", "")); v *= {"k": 1e3, "l": 1e5, "lakh": 1e5}.get(amt.group(2) or "", 1)
@@ -407,10 +373,8 @@ def chat(con, session_id, message, as_of):
     system = SYSTEM.format(as_of=as_of, event_start=ev["event_starts_at"], event_end=ev["event_ends_at"])
     prov = provider()
     try:
-        if prov == "gemini":
-            answer = _gemini_loop(ctx, system, history, message)
-        elif prov == "anthropic":
-            answer = _anthropic_loop(ctx, system, history, message)
+        if prov == "groq":
+            answer = _groq_loop(ctx, system, history, message)
         else:
             answer = _rules(ctx, message)
     except Exception as e:

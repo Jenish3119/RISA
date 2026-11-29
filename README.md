@@ -15,21 +15,28 @@ The 3-slide strategy deck and its README (research, assumptions, calculations) a
 ## Run it (2 minutes)
 
 ```bash
-cd growth_center
-export GEMINI_API_KEY=...        # optional, free key from https://aistudio.google.com  (or ANTHROPIC_API_KEY=...)
+export GROQ_API_KEY=...          # optional; create a free developer key at https://console.groq.com/keys
 ./run.sh                          # installs requirements, serves http://localhost:8000
 ```
 
 - On the first start, the database `data/growth_center.db` is built from the original RISA `Attendee Dataset.xlsx` (bundled in `data/`).
 - **Data & targets → Reset to original data** restores that original state at any time.
-- **Without an AI key,** the analyst runs in a labelled *rules mode*. It still uses the same data tools, but it only handles common questions. With a key it uses Gemini (`GEMINI_MODELS`, default `gemini-3.5-flash,gemini-3.1-flash-lite,gemini-flash-lite-latest`, tried in order so an overloaded model falls through to the next) or Claude (`ANTHROPIC_MODEL`, default `claude-opus-5-5`).
-- **Docker:** `docker build -t growth-center . && docker run -p 8000:8000 -e GEMINI_API_KEY=... growth-center`.
+- **Without an AI key,** the analyst runs in a labelled *rules mode*. With `GROQ_API_KEY`, tool calls use Groq's OpenAI-compatible endpoint (`GROQ_MODEL`, default `openai/gpt-oss-20b`). Keys belong in environment variables, never source files.
+- **Docker:** `docker build -t growth-center . && docker run -p 8000:8000 -e GROQ_API_KEY="$GROQ_API_KEY" growth-center`.
 - **Tests:** `python3 tests/test_app.py`. They check:
   - the audited 2025 numbers
   - that no future data leaks into an earlier snapshot
   - that edits flow into the analytics
   - that the SQL tool is read-only
   - that the AI proposes, then waits for confirmation before it writes
+
+## Render deployment and persistence
+
+`render.yaml` prepares a free Render web service and requests `GROQ_API_KEY`, `DATABASE_URL` and `APP_ADMIN_TOKEN` as dashboard-managed secrets. Set `APP_ADMIN_TOKEN` to a long random value; public edits are disabled on Render until it is set. The dashboard asks for the token when the first edit is made and keeps it in tab-only session storage. Do not commit secret values.
+
+Render's free web service filesystem is ephemeral, and free Render Postgres expires after 30 days. To keep edits across restarts without paying Render, create a free-tier external Postgres database (for example Neon or Supabase), copy its connection URL into `DATABASE_URL` in Render, and redeploy. The app uses Postgres when this variable is set and local SQLite otherwise. Without an external Postgres URL, hosted edits will reset when Render restarts or spins down.
+
+The Postgres option uses `psycopg` and initializes the schema and source workbook on first start. The workbook remains the reset source; operational edits and chat history live in Postgres.
 
 ## How it works
 
@@ -104,7 +111,7 @@ Each proposal shows as a card with **Confirm / Reject** buttons, or you can repl
 - **Python:** FastAPI, pandas, SQLite.
 - **Front end:** plain JS with Chart.js (MIT).
 - **Fonts:** Geist and Geist Mono (OFL).
-- **AI:** Gemini API or the Claude API.
+- **AI:** Groq API (optional; rules mode works without a key).
 - **Building this app:** Claude, an AI assistant from Anthropic.
 
 The metric definitions and thresholds come from my own analysis (summarised in `strategy/README_strategy.md`). All code was written for this assignment, and the numbers were verified against that analysis (see `tests/`).

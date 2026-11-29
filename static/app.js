@@ -2,7 +2,14 @@
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const api = async (path, opts = {}) => {
-  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
+  const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+  const token = sessionStorage.getItem("gcAdminToken");
+  if (token) headers["X-Admin-Token"] = token;
+  let r = await fetch(path, { ...opts, headers, body: opts.body ? JSON.stringify(opts.body) : undefined });
+  if (r.status === 401) {
+    const entered = prompt("Enter the dashboard admin token (kept in this browser tab only):");
+    if (entered) { sessionStorage.setItem("gcAdminToken", entered); headers["X-Admin-Token"] = entered; r = await fetch(path, { ...opts, headers, body: opts.body ? JSON.stringify(opts.body) : undefined }); }
+  }
   if (!r.ok) { const t = await r.text(); alert(t); throw new Error(t); }
   return r.json();
 };
@@ -13,6 +20,12 @@ const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 const md = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/_(Rules mode.+?)_/g, "<i>$1</i>");
 let S = null, SEL = null, CH = {};
 const SID = localStorage.gcSession || (localStorage.gcSession = "s-" + Math.random().toString(36).slice(2, 10));
+const chatToggle = document.createElement("button");
+chatToggle.id = "chatToggle"; chatToggle.className = "btn blue"; chatToggle.textContent = "Ask AI";
+chatToggle.hidden = true; document.body.append(chatToggle);
+chatToggle.onclick = () => { document.body.classList.toggle("chat-open"); chatToggle.textContent = document.body.classList.contains("chat-open") ? "Close chat" : "Ask AI"; };
+const updateChatToggle = () => { chatToggle.hidden = innerWidth > 1023; };
+addEventListener("resize", updateChatToggle); updateChatToggle();
 
 // ---------------- tabs & date
 $$("#tabs button").forEach((b) => (b.onclick = () => { $$("#tabs button").forEach((x) => x.classList.toggle("on", x === b)); $$(".tab").forEach((t) => t.classList.toggle("on", t.id === b.dataset.tab)); renderTab(b.dataset.tab); }));
@@ -55,7 +68,7 @@ function renderOverview() {
     datasets: [{ label: "Cumulative registrations", data: w.map((x) => x.cumulative_registrations), borderColor: "#0F5BFF", backgroundColor: "#0F5BFF", tension: .2 },
       { label: "Target path", data: w.map((x) => x.path_registrations), borderColor: "#000", borderDash: [5, 4], pointRadius: 0, tension: .2 },
       { type: "bar", label: "Weekly registrations", data: w.map((x) => x.registrations), backgroundColor: "#87ADFF", yAxisID: "y2" }] },
-    options: { plugins: { legend: { labels: { font: { family: "Geist" }, boxWidth: 12 } } }, scales: { y: { beginAtZero: true }, y2: { position: "right", beginAtZero: true, grid: { display: false } } } } });
+    options: { plugins: { legend: { labels: { font: { family: "Geist" }, boxWidth: 12 } } }, scales: { x: { ticks: { autoSkip: true, maxTicksLimit: 6, maxRotation: 0 } }, y: { beginAtZero: true }, y2: { position: "right", beginAtZero: true, grid: { display: false } } } } });
   $("#pathNote").textContent = o.pace.method + " " + o.projection.method;
   // funnel
   const T = S.funnel.total;
@@ -76,9 +89,9 @@ function renderOverview() {
     const bad = c.checks.filter((x) => x.verdict === c.recommendation || (c.recommendation === "scale" && x.verdict === "scale"));
     const why = bad.slice(0, 3).map((x) => `${x.label} <b>${x.unit === "INR" ? inr(x.value) : x.value + "%"}</b> (${x.verdict} line ${x.unit === "INR" ? inr(x.lines[x.verdict]) : x.lines[x.verdict] + "%"})`).join("; ");
     return `<div class="alert ${c.recommendation}"><span class="pill ${c.recommendation}">${c.recommendation}</span> <b>${esc(c.campaign_name)}</b> <span class="dim">· ${esc(c.status)}</span><div class="note">${why}</div>
-      <div class="acts"><button class="btn sm" onclick="quickTask('${c.campaign_id}','${c.recommendation}')">Create task</button>
-      <button class="btn sm ghost" onclick="askAI('Why is ${esc(c.campaign_name)} flagged ${c.recommendation}, and what exactly should we do?')">Ask AI why</button>
-      <button class="btn sm ghost" onclick="logDecision('${c.campaign_id}','${c.recommendation}')">Log decision</button></div></div>`;
+      <div class="acts"><button class="btn sm" data-quick-task="${esc(c.campaign_id)}" data-recommendation="${esc(c.recommendation)}">Create task</button>
+      <button class="btn sm ghost" data-ask-campaign="${esc(c.campaign_id)}">Ask AI why</button>
+      <button class="btn sm ghost" data-log-campaign="${esc(c.campaign_id)}" data-recommendation="${esc(c.recommendation)}">Log decision</button></div></div>`;
   }).join("") : `<div class="dim">No campaign is at a change or stop line.</div>`;
   // glance
   $("#glance").innerHTML = `<table><tr><th>Campaign</th><th class="n">Regs</th><th class="n">Spend</th><th class="n">₹/reg</th><th class="n">${S.overview.event_started ? "₹/attendee" : "Proj. ₹/attendee*"}</th><th>Signal</th></tr>` +
@@ -128,12 +141,12 @@ async function renderDetail(cid) {
     <table><tr><th>Signal</th><th class="n">Value</th><th class="n">Scale</th><th class="n">Change</th><th class="n">Stop</th><th>Verdict</th></tr>${h.checks.map((x) => `<tr><td>${esc(x.label)}</td><td class="n">${x.value ?? "—"}</td><td class="n">${x.lines.scale}</td><td class="n">${x.lines.change}</td><td class="n">${x.lines.stop}</td><td><span class="pill ${x.verdict === "n/a" ? "na" : x.verdict}">${x.verdict}</span></td></tr>`).join("")}</table>
     <div class="note">Weakest stage vs all campaigns: <b>${b.weakest_stage ? `${b.weakest_stage.stage} ${b.weakest_stage.campaign_pct}% vs ${b.weakest_stage.all_campaigns_pct}%` : "—"}</b>. Window registrations ${h.window_registrations}, spend ${inr(h.window_spend_inr)}.</div>
     <canvas id="campChart" height="150"></canvas>
-    <div class="row"><button class="btn sm" onclick="quickTask('${cid}','${h.recommendation === "n/a" || h.recommendation === "hold" ? "change" : h.recommendation}')">Create task</button><button class="btn sm ghost" onclick="askAI('Diagnose ${esc(r.campaign_name)} as of ${S.as_of}: what is driving its numbers and what should we do?')">Ask AI to diagnose</button></div>`;
+    <div class="row"><button class="btn sm" data-quick-task="${esc(cid)}" data-recommendation="${h.recommendation === "n/a" || h.recommendation === "hold" ? "change" : h.recommendation}">Create task</button><button class="btn sm ghost" data-ask-campaign="${esc(cid)}">Ask AI to diagnose</button></div>`;
   CH.camp && CH.camp.destroy();
   CH.camp = new Chart($("#campChart"), { data: { labels: w.weeks.map((x) => x.week_start.slice(5)),
     datasets: [{ type: "bar", label: "Registrations", data: w.weeks.map((x) => x.registrations), backgroundColor: "#0F5BFF" },
       { type: "line", label: "Spend ₹", data: w.weeks.map((x) => x.spend_inr), borderColor: "#000", yAxisID: "y2", tension: .2 }] },
-    options: { plugins: { legend: { labels: { boxWidth: 12 } } }, scales: { y2: { position: "right", grid: { display: false } } } } });
+    options: { plugins: { legend: { labels: { boxWidth: 12 } } }, scales: { x: { ticks: { autoSkip: true, maxTicksLimit: 6, maxRotation: 0 } }, y2: { position: "right", grid: { display: false } } } } });
 }
 $("#simGo").onclick = async () => {
   const r = await api(`/api/simulate?from_id=${$("#simFrom").value}&to_id=${$("#simTo").value}&amount=${$("#simAmt").value}`);
@@ -141,6 +154,15 @@ $("#simGo").onclick = async () => {
   const d = Object.values(r.detail);
   $("#simOut").innerHTML = `<b>Net change in projected attendees: ${r.net_attendee_change >= 0 ? "+" : ""}${r.net_attendee_change}</b><br>` + d.map((x) => `${esc(x.campaign_name)}: ${inr(x.spend_before)} → ${inr(x.spend_after)}, attendees ${x.attendees_before} → ${x.attendees_after}, marginal ₹/attendee ${inr(x.marginal_cost_per_attendee_inr)}${x.beyond_2x_observed ? " ⚠ beyond 2× observed spend" : ""}`).join("<br>");
 };
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-quick-task], [data-ask-campaign], [data-log-campaign]");
+  if (!b) return;
+  const cid = b.dataset.quickTask || b.dataset.askCampaign || b.dataset.logCampaign;
+  const campaign = S.campaigns.find((c) => c.campaign_id === cid);
+  if (b.hasAttribute("data-quick-task")) quickTask(cid, b.dataset.recommendation);
+  else if (b.hasAttribute("data-log-campaign")) logDecision(cid, b.dataset.recommendation);
+  else askAI(`${b.textContent.trim() === "Ask AI why" ? `Why is ${campaign.campaign_name} flagged ${b.dataset.recommendation}, and what exactly should we do?` : `Diagnose ${campaign.campaign_name} as of ${S.as_of}: what is driving its numbers and what should we do?`}`);
+});
 
 // ---------------- tasks
 async function renderTasks() {
@@ -193,7 +215,7 @@ $("#decForm").onsubmit = async (e) => { e.preventDefault(); await api("/api/deci
 // ---------------- chat
 function addMsg(role, text, meta = {}) {
   const d = document.createElement("div"); d.className = "msg " + role; d.innerHTML = md(text);
-  if (meta.trace?.length) d.innerHTML += `<div class="trace">data used: ${[...new Set(meta.trace.map((t) => t.tool))].join(", ")}${meta.model ? " · " + meta.model : ""}</div>`;
+  if (meta.trace?.length) d.innerHTML += `<div class="trace">data used: ${esc([...new Set(meta.trace.map((t) => t.tool))].join(", "))}${meta.model ? " · " + esc(meta.model) : ""}</div>`;
   (meta.proposals || []).forEach((p) => d.append(propCard(p)));
   $("#msgs").append(d); $("#msgs").scrollTop = 1e9; return d;
 }

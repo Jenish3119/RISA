@@ -1,16 +1,33 @@
 """CampusFest Growth Center: FastAPI backend. Run: uvicorn app.main:app --port 8000"""
-import os, threading, uuid
-from typing import Optional
-from fastapi import FastAPI, HTTPException
+import os, threading, uuid, secrets
+from typing import Optional, Literal
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from . import db, metrics as M, agent
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 app = FastAPI(title="CampusFest Growth Center")
 CON = db.init()
 LOCK = threading.RLock()
+ADMIN_TOKEN = os.environ.get("APP_ADMIN_TOKEN", "").strip()
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    if (ADMIN_TOKEN or os.environ.get("RENDER")) and request.method not in ("GET", "HEAD", "OPTIONS") and request.url.path.startswith("/api/"):
+        if not ADMIN_TOKEN:
+            return __import__("starlette.responses", fromlist=["JSONResponse"]).JSONResponse({"detail": "Set APP_ADMIN_TOKEN in the deployment environment to enable dashboard edits."}, status_code=503)
+        supplied = request.headers.get("x-admin-token", "")
+        if not secrets.compare_digest(supplied, ADMIN_TOKEN):
+            return __import__("starlette.responses", fromlist=["JSONResponse"]).JSONResponse({"detail": "Admin token required."}, status_code=401)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'"
+    return response
 
 
 def as_of_default():
@@ -65,7 +82,7 @@ def put_settings(s: Settings):
 # ---------------------------------------------------------------- campaigns & source data edits
 class CampaignPatch(BaseModel):
     status: Optional[str] = None
-    planned_budget_inr: Optional[int] = None
+    planned_budget_inr: Optional[int] = Field(default=None, ge=0, le=100_000_000)
     owner_name: Optional[str] = None
     notes: Optional[str] = None
 
@@ -93,11 +110,11 @@ def list_daily(campaign_id: Optional[str] = None, limit: int = 60):
 class Daily(BaseModel):
     campaign_id: str
     activity_date: str
-    impressions: int = 0
-    clicks: int = 0
-    reported_reach: int = 0
-    landing_page_sessions: int = 0
-    registration_starts: int = 0
+    impressions: int = Field(default=0, ge=0)
+    clicks: int = Field(default=0, ge=0)
+    reported_reach: int = Field(default=0, ge=0)
+    landing_page_sessions: int = Field(default=0, ge=0)
+    registration_starts: int = Field(default=0, ge=0)
     marketing_spend_inr: int = 0
     platform: str = "manual entry"
 
@@ -185,22 +202,22 @@ def put_threshold(metric: str, t: Thr):
 
 # ---------------------------------------------------------------- tasks & decisions
 class Task(BaseModel):
-    title: str
+    title: str = Field(min_length=1, max_length=240)
     campaign_id: Optional[str] = None
     owner_name: Optional[str] = None
     due_date: Optional[str] = None
-    status: str = "todo"
-    priority: str = "medium"
+    status: Literal["todo", "in_progress", "blocked", "done"] = "todo"
+    priority: Literal["low", "medium", "high"] = "medium"
     rationale: str = ""
 
 
 class TaskPatch(BaseModel):
-    title: Optional[str] = None
+    title: Optional[str] = Field(default=None, min_length=1, max_length=240)
     campaign_id: Optional[str] = None
     owner_name: Optional[str] = None
     due_date: Optional[str] = None
-    status: Optional[str] = None
-    priority: Optional[str] = None
+    status: Optional[Literal["todo", "in_progress", "blocked", "done"]] = None
+    priority: Optional[Literal["low", "medium", "high"]] = None
     rationale: Optional[str] = None
 
 
@@ -212,10 +229,11 @@ def tasks():
 @app.post("/api/tasks")
 def add_task(t: Task):
     with LOCK:
-        cur = CON.execute("INSERT INTO tasks (title,campaign_id,owner_name,due_date,status,priority,source,rationale,created_at,updated_at) VALUES (?,?,?,?,?,?,'user',?,?,?)",
+        cur = CON.execute("INSERT INTO tasks (title,campaign_id,owner_name,due_date,status,priority,source,rationale,created_at,updated_at) VALUES (?,?,?,?,?,?,'user',?,?,?) RETURNING id",
                           (t.title, t.campaign_id or None, t.owner_name, t.due_date, t.status, t.priority, t.rationale, db.now(), db.now()))
-        db.audit(CON, "task", cur.lastrowid, t.model_dump()); CON.commit()
-        return dict(CON.execute("SELECT * FROM tasks WHERE id=?", (cur.lastrowid,)).fetchone())
+        task_id = cur.fetchone()[0]
+        db.audit(CON, "task", task_id, t.model_dump()); CON.commit()
+        return dict(CON.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
 
 
 @app.patch("/api/tasks/{tid}")
@@ -239,16 +257,17 @@ def delete_task(tid: int):
 
 class Decision(BaseModel):
     campaign_id: str
-    decision: str
+    decision: Literal["scale", "hold", "change", "stop"]
     rationale: str
 
 
 @app.post("/api/decisions")
 def add_decision(d: Decision):
     with LOCK:
-        cur = CON.execute("INSERT INTO decisions (campaign_id,decision,rationale,source,created_at) VALUES (?,?,?,'user',?)", (d.campaign_id, d.decision, d.rationale, db.now()))
-        db.audit(CON, "decision", cur.lastrowid, d.model_dump()); CON.commit()
-    return {"id": cur.lastrowid}
+        cur = CON.execute("INSERT INTO decisions (campaign_id,decision,rationale,source,created_at) VALUES (?,?,?,'user',?) RETURNING id", (d.campaign_id, d.decision, d.rationale, db.now()))
+        decision_id = cur.fetchone()[0]
+        db.audit(CON, "decision", decision_id, d.model_dump()); CON.commit()
+    return {"id": decision_id}
 
 
 @app.get("/api/audit")
@@ -258,8 +277,8 @@ def audit_log(limit: int = 100):
 
 # ---------------------------------------------------------------- chat
 class ChatIn(BaseModel):
-    session_id: str
-    message: str
+    session_id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
+    message: str = Field(min_length=1, max_length=4000)
     as_of: Optional[str] = None
 
 

@@ -5,7 +5,53 @@ from contextlib import contextmanager
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_PATH = os.environ.get("GC_DB", os.path.join(ROOT, "data", "growth_center.db"))
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 SOURCE_XLSX = os.environ.get("GC_SOURCE", os.path.join(ROOT, "data", "attendee_dataset.xlsx"))
+
+
+class CompatRow(dict):
+    """Postgres row with sqlite.Row's integer indexing and mapping behavior."""
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return tuple(self.values())[key]
+        return super().__getitem__(key)
+
+
+class PostgresConnection:
+    """Small SQLite-compatible DB-API surface for this app's SQL and local Postgres deployments."""
+    def __init__(self, url):
+        import psycopg
+        def row_factory(cur):
+            names = [c.name for c in cur.description]
+            return lambda values: CompatRow(zip(names, values))
+        self.raw = psycopg.connect(url, row_factory=row_factory)
+
+    def execute(self, sql, params=()):
+        import re
+        q = sql.strip()
+        if q.upper().startswith("PRAGMA "):
+            return self.raw.execute("SELECT 1")
+        ignore = bool(re.match(r"(?is)^INSERT\s+OR\s+IGNORE\s+INTO\s+", q))
+        replace = bool(re.match(r"(?is)^INSERT\s+OR\s+REPLACE\s+INTO\s+", q))
+        q = re.sub(r"(?i)\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", "SERIAL PRIMARY KEY", q)
+        q = re.sub(r"(?i)^INSERT\s+OR\s+(?:IGNORE|REPLACE)\s+INTO\s+", "INSERT INTO ", q)
+        q = q.replace("?", "%s")
+        if ignore:
+            q += " ON CONFLICT DO NOTHING"
+        elif replace:
+            table = re.search(r"(?i)INSERT\s+INTO\s+(\w+)", q).group(1)
+            key, columns = ("effective_at", ["effective_at", "identified_external_people_goal", "registration_goal", "unique_external_visitors_goal", "marketing_budget_inr", "target_version"]) if table == "targets" else ("key", ["key", "value"])
+            q += f" ON CONFLICT ({key}) DO UPDATE SET " + ", ".join(f"{c}=EXCLUDED.{c}" for c in columns if c != key)
+        return self.raw.execute(q, params)
+
+    def executescript(self, script):
+        for statement in script.split(";"):
+            if statement.strip():
+                self.execute(statement)
+        self.commit()
+
+    def commit(self): self.raw.commit()
+    def close(self): self.raw.close()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS event (event_name TEXT, history_start TEXT, history_end TEXT, event_starts_at TEXT, event_ends_at TEXT, timezone TEXT, currency TEXT);
@@ -48,6 +94,8 @@ def now():
     return dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 def connect(path=None):
+    if DATABASE_URL:
+        return PostgresConnection(DATABASE_URL)
     con = sqlite3.connect(path or DB_PATH, check_same_thread=False)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys=ON")
@@ -126,6 +174,13 @@ def seed_management(con, as_of_default="2025-03-15"):
     con.commit()
 
 def init(reset=False, path=None):
+    if DATABASE_URL:
+        con = connect()
+        con.executescript(SCHEMA)
+        if reset or con.execute("SELECT COUNT(*) FROM daily_marketing").fetchone()[0] == 0:
+            load_source(con)
+            seed_management(con)
+        return con
     p = path or DB_PATH
     if reset and os.path.exists(p):
         os.remove(p)

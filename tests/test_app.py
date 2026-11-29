@@ -31,18 +31,33 @@ def test_sql_readonly():
     assert "error" in agent.run_tool(ctx, "run_sql", {"query": "DELETE FROM tasks"})
     r = agent.run_tool(ctx, "run_sql", {"query": "SELECT COUNT(*) FROM people WHERE person_type='external'"})
     assert r["rows"][0][0] == 3625
+    assert "error" in agent.run_tool(ctx, "run_sql", {"query": "WITH x AS (SELECT 1) DELETE FROM tasks"})
 
-def test_gemini_loop_and_confirmation(monkeypatch=None):
+
+def test_postgres_sql_translation():
+    class FakeRaw:
+        def __init__(self): self.query = None
+        def execute(self, query, params=()): self.query = (query, params); return self
+    pg = db.PostgresConnection.__new__(db.PostgresConnection)
+    pg.raw = FakeRaw()
+    pg.execute("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+    assert "SERIAL PRIMARY KEY" in pg.raw.query[0]
+    pg.execute("INSERT OR IGNORE INTO owners VALUES (?,?)", ("x", "X"))
+    assert "ON CONFLICT DO NOTHING" in pg.raw.query[0] and pg.raw.query[1] == ("x", "X")
+    pg.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", ("k", "v"))
+    assert "ON CONFLICT (key) DO UPDATE" in pg.raw.query[0]
+
+def test_groq_loop_and_confirmation(monkeypatch=None):
     calls = iter([
-        {"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "propose_task", "args": {"title": "Pause paid set B", "campaign_id": "C02", "rationale": "CPR above stop line"}}}]}}]},
-        {"candidates": [{"content": {"role": "model", "parts": [{"text": "I proposed a task. Confirm to add it."}]}}]},
+        {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "propose_task", "arguments": json.dumps({"title": "Pause paid set B", "campaign_id": "C02", "rationale": "CPR above stop line"})}}]}}]},
+        {"choices": [{"message": {"role": "assistant", "content": "I proposed a task. Confirm to add it."}}]},
     ])
     class R(io.BytesIO):
         def __enter__(self): return self
         def __exit__(self, *a): pass
     orig = agent.urllib.request.urlopen
     agent.urllib.request.urlopen = lambda req, timeout=0: R(json.dumps(next(calls)).encode())
-    os.environ["GEMINI_API_KEY"] = "test"
+    os.environ["GROQ_API_KEY"] = "test"
     try:
         n0 = con.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
         r = agent.chat(con, "s1", "create a task to pause paid social set B", "2025-03-15")
@@ -50,7 +65,7 @@ def test_gemini_loop_and_confirmation(monkeypatch=None):
         r2 = agent.chat(con, "s1", "yes", "2025-03-15")
         assert r2["applied"][0]["applied"] and con.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == n0 + 1
     finally:
-        agent.urllib.request.urlopen = orig; del os.environ["GEMINI_API_KEY"]
+        agent.urllib.request.urlopen = orig; del os.environ["GROQ_API_KEY"]
 
 if __name__ == "__main__":
     for k, f in list(globals().items()):

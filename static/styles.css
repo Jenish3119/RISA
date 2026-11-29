@@ -16,7 +16,7 @@ nav button { background: none; border: 0; color: var(--g8); font-size: 11.5px; l
 nav button.on { color: #fff; border-bottom-color: var(--blue); }
 .asof { margin-left: auto; display: flex; gap: 8px; align-items: center; }
 .asof input, .asof select { background: #111; color: #fff; border: 1px solid #333; padding: 5px 8px; font: inherit; font-size: 12px; }
-.layout { display: grid; grid-template-columns: 1fr 400px; height: calc(100vh - 52px); }
+.layout { display: grid; grid-template-columns: minmax(0, 1fr) 400px; height: calc(100vh - 52px); }
 main { overflow: auto; padding: 18px 22px 40px; }
 .tab { display: none; } .tab.on { display: block; }
 .eyebrow { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--g4); margin: 4px 0 10px; }
@@ -61,6 +61,7 @@ td input, td select { padding: 3px 5px; font-size: 12px; width: 100%; }
 .task select { font-size: 11px; padding: 2px 4px; }
 /* chat */
 #chat { border-left: 1px solid var(--rule); display: flex; flex-direction: column; background: var(--paper); min-height: 0; }
+#chatToggle[hidden] { display: none; }
 .chathead { padding: 12px 14px; display: flex; justify-content: space-between; align-items: center; background: #000; color: #fff; font-size: 11px; }
 .badge { font-size: 10px; padding: 2px 6px; background: var(--blue); color: #fff; }
 #msgs { flex: 1; overflow: auto; padding: 12px; }
@@ -76,4 +77,48 @@ td input, td select { padding: 3px 5px; font-size: 12px; width: 100%; }
 #chatForm { display: flex; gap: 6px; padding: 10px 12px; border-top: 1px solid var(--rule); }
 #chatIn { flex: 1; }
 .typing { color: var(--g8); font-style: italic; }
-@media (max-width: 1200px) { .layout { grid-template-columns: 1fr 340px; } .kpis { grid-template-columns: repeat(3, 1fr); } }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+#glance, #campTable, #targets, #thresholds, #daily, #decisions, #audit { overflow-x: auto; }
+#campTable table { min-width: 1050px; }
+#daily table { min-width: 850px; }
+@media (max-width: 1200px) {
+  .layout { grid-template-columns: minmax(0, 1fr) 340px; }
+  .kpis { grid-template-columns: repeat(3, 1fr); }
+  .bar { gap: 10px; padding: 0 12px; }
+  nav { overflow-x: auto; min-width: 0; }
+  nav button { white-space: nowrap; padding-left: 8px; padding-right: 8px; }
+}
+@media (max-width: 1023px) {
+  .layout { display: block; height: calc(100vh - 52px); }
+  main { height: 100%; padding: 14px; }
+  #chat { display: none; position: fixed; z-index: 10; inset: 52px 0 0; border-left: 0; }
+  body.chat-open #chat { display: flex; }
+  #chatToggle { display: block; position: fixed; z-index: 11; right: 16px; bottom: 16px; box-shadow: 0 2px 12px #0003; }
+  body.chat-open #chatToggle { bottom: auto; top: 60px; }
+  .bar { overflow: hidden; }
+  .bar > .mono { display: none; }
+  nav { flex: 1; margin-left: 0; }
+  .grid2 { grid-template-columns: 1fr; }
+  .kanban { grid-template-columns: repeat(4, minmax(190px, 1fr)); overflow-x: auto; }
+}
+@media (max-width: 600px) {
+  .bar { height: auto; min-height: 52px; flex-wrap: wrap; gap: 0 8px; padding: 6px 10px 0; }
+  .bar .logo { margin: 5px 4px 7px 0; }
+  nav { order: 3; flex-basis: 100%; margin: 0; }
+  nav button { padding: 8px 9px; font-size: 10px; }
+  .asof { margin-left: auto; gap: 4px; }
+  .asof .mono { display: none; }
+  .asof input, .asof select { max-width: 132px; font-size: 11px; }
+  .layout { height: calc(100vh - 84px); }
+  #chat { top: 84px; }
+  main { padding: 12px 10px 28px; }
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+  .kpi { padding: 10px; min-height: 112px; }
+  .kpi .v { font-size: 22px; overflow-wrap: anywhere; }
+  .funnelrow { grid-template-columns: 125px minmax(36px, 1fr); gap: 6px; }
+  .funnelrow > span:last-child { grid-column: 2; }
+  .card { padding: 11px; }
+  .row { flex-wrap: wrap; }
+  .row > label { display: flex; align-items: center; gap: 4px; }
+  #campTable table { min-width: 1050px; }
+}

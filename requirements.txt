@@ -2,4 +2,4 @@ fastapi>=0.110
 uvicorn>=0.29
 pandas>=2.0
 openpyxl>=3.1
-anthropic>=2.0   # only needed if you use ANTHROPIC_API_KEY
+psycopg[binary]>=3.2  # optional managed Postgres via DATABASE_URL
