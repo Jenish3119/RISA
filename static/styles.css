@@ -1,0 +1,79 @@
+@font-face { font-family: Geist; src: url(/static/fonts/Geist-Regular.ttf); font-weight: 400; }
+@font-face { font-family: Geist; src: url(/static/fonts/Geist-Medium.ttf); font-weight: 500; }
+@font-face { font-family: Geist; src: url(/static/fonts/Geist-SemiBold.ttf); font-weight: 600; }
+@font-face { font-family: "Geist Mono"; src: url(/static/fonts/GeistMono-Regular.ttf); }
+:root { --blue: #0F5BFF; --ink: #0A0A0A; --g4: #4A4A4A; --g8: #8A8A8A; --rule: #DDDDDD; --paper: #F7F5F3; --tint: #E7EEFF;
+  --stop: #E5484D; --change: #B9802F; --ok: #087C82; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.45 Geist, Inter, system-ui, sans-serif; color: var(--ink); background: #fff; }
+.mono, .eyebrow, .badge, th, nav button { font-family: "Geist Mono", ui-monospace, monospace; }
+.dim { color: var(--g8); }
+.bar { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 18px; height: 52px; padding: 0 20px; background: #000; color: #fff; }
+.bar .logo { height: 18px; }
+.bar .mono { font-size: 11px; letter-spacing: .06em; }
+nav { display: flex; gap: 4px; margin-left: 10px; }
+nav button { background: none; border: 0; color: var(--g8); font-size: 11.5px; letter-spacing: .05em; text-transform: uppercase; padding: 16px 10px; cursor: pointer; border-bottom: 3px solid transparent; }
+nav button.on { color: #fff; border-bottom-color: var(--blue); }
+.asof { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+.asof input, .asof select { background: #111; color: #fff; border: 1px solid #333; padding: 5px 8px; font: inherit; font-size: 12px; }
+.layout { display: grid; grid-template-columns: 1fr 400px; height: calc(100vh - 52px); }
+main { overflow: auto; padding: 18px 22px 40px; }
+.tab { display: none; } .tab.on { display: block; }
+.eyebrow { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--g4); margin: 4px 0 10px; }
+.eyebrow::first-letter { color: var(--blue); }
+.card { border: 1px solid var(--rule); padding: 14px 16px; margin-bottom: 14px; background: #fff; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 14px; }
+.kpi { border: 1px solid var(--rule); padding: 12px 14px; }
+.kpi .l { font: 10.5px "Geist Mono", monospace; text-transform: uppercase; color: var(--g4); letter-spacing: .05em; }
+.kpi .v { font-size: 28px; font-weight: 500; margin: 2px 0; }
+.kpi .s { font-size: 12px; color: var(--g4); }
+.kpi.hero { background: var(--blue); color: #fff; border-color: var(--blue); }
+.kpi.hero .l, .kpi.hero .s { color: #fff; }
+.bar2 { height: 6px; background: var(--paper); margin-top: 6px; position: relative; }
+.bar2 i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--ink); }
+.kpi.hero .bar2 { background: rgba(255,255,255,.3); } .kpi.hero .bar2 i { background: #fff; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th { background: #000; color: #fff; font-size: 10.5px; font-weight: 400; text-transform: uppercase; letter-spacing: .04em; text-align: left; padding: 7px 8px; }
+td { padding: 7px 8px; border-bottom: 1px solid var(--rule); }
+tr.click { cursor: pointer; } tr.click:hover td { background: var(--tint); } tr.sel td { background: var(--tint); }
+td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+.pill { display: inline-block; font: 10.5px "Geist Mono", monospace; text-transform: uppercase; padding: 2px 7px; color: #fff; }
+.pill.scale { background: var(--ok); } .pill.hold { background: var(--g8); } .pill.change { background: var(--change); } .pill.stop { background: var(--stop); } .pill.na { background: #ccc; }
+.funnelrow { display: grid; grid-template-columns: 170px 1fr 190px; align-items: center; gap: 10px; margin: 5px 0; font-size: 12.5px; }
+.funnelrow .b { height: 18px; background: var(--blue); } .funnelrow .b.anon { background: #87ADFF; }
+.alert { border-left: 3px solid var(--stop); padding: 8px 10px; margin-bottom: 8px; background: #fff; border-top: 1px solid var(--rule); border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+.alert.change { border-left-color: var(--change); } .alert.scale { border-left-color: var(--ok); }
+.alert .acts { margin-top: 6px; display: flex; gap: 6px; }
+.btn { background: var(--ink); color: #fff; border: 0; padding: 7px 12px; font: 12px Geist, sans-serif; cursor: pointer; }
+.btn.blue { background: var(--blue); } .btn.ghost { background: #fff; color: var(--ink); border: 1px solid var(--ink); } .btn.sm { padding: 4px 8px; font-size: 11px; }
+.row { display: flex; gap: 8px; align-items: center; margin: 8px 0; } .row.wrap { flex-wrap: wrap; }
+input, select { font: 13px Geist, sans-serif; padding: 6px 8px; border: 1px solid var(--rule); background: #fff; }
+td input, td select { padding: 3px 5px; font-size: 12px; width: 100%; }
+.note { font-size: 12px; color: var(--g4); margin-top: 6px; }
+.kanban { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.col { background: var(--paper); padding: 10px; min-height: 200px; }
+.col h4 { margin: 0 0 8px; font: 11px "Geist Mono", monospace; text-transform: uppercase; letter-spacing: .05em; }
+.task { background: #fff; border: 1px solid var(--rule); padding: 8px 10px; margin-bottom: 8px; font-size: 12.5px; }
+.task .t { font-weight: 500; } .task .m { color: var(--g4); font-size: 11.5px; margin: 3px 0; }
+.task .ai { font: 10px "Geist Mono", monospace; background: var(--blue); color: #fff; padding: 1px 5px; margin-left: 4px; }
+.task.overdue { border-left: 3px solid var(--stop); }
+.task select { font-size: 11px; padding: 2px 4px; }
+/* chat */
+#chat { border-left: 1px solid var(--rule); display: flex; flex-direction: column; background: var(--paper); min-height: 0; }
+.chathead { padding: 12px 14px; display: flex; justify-content: space-between; align-items: center; background: #000; color: #fff; font-size: 11px; }
+.badge { font-size: 10px; padding: 2px 6px; background: var(--blue); color: #fff; }
+#msgs { flex: 1; overflow: auto; padding: 12px; }
+.msg { margin-bottom: 10px; padding: 9px 11px; font-size: 13px; white-space: pre-wrap; }
+.msg.user { background: #000; color: #fff; margin-left: 40px; }
+.msg.assistant { background: #fff; border: 1px solid var(--rule); margin-right: 10px; }
+.msg .trace { font: 10.5px "Geist Mono", monospace; color: var(--g8); margin-top: 6px; }
+.prop { border: 1px solid var(--blue); background: var(--tint); padding: 8px; margin-top: 8px; font-size: 12.5px; }
+.prop .acts { margin-top: 6px; display: flex; gap: 6px; }
+.prop.applied { border-color: var(--ok); background: #E7F2F2; } .prop.rejected { opacity: .5; }
+#suggest { padding: 6px 12px; display: flex; flex-wrap: wrap; gap: 6px; }
+#suggest button { font: 11.5px Geist, sans-serif; background: #fff; border: 1px solid var(--rule); padding: 4px 8px; cursor: pointer; text-align: left; }
+#chatForm { display: flex; gap: 6px; padding: 10px 12px; border-top: 1px solid var(--rule); }
+#chatIn { flex: 1; }
+.typing { color: var(--g8); font-style: italic; }
+@media (max-width: 1200px) { .layout { grid-template-columns: 1fr 340px; } .kpis { grid-template-columns: repeat(3, 1fr); } }

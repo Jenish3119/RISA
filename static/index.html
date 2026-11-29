@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Growth Center · CampusFest</title>
+<link rel="stylesheet" href="/static/styles.css">
+<script src="/static/vendor/chart.umd.js"></script>
+</head>
+<body>
+<header class="bar">
+  <img src="/static/risa_logo_white.svg" class="logo" alt="RISA">
+  <span class="mono dim">GROWTH CENTER · CAMPUSFEST ATTENDEE GROWTH</span>
+  <nav id="tabs">
+    <button data-tab="overview" class="on">01 Overview</button>
+    <button data-tab="campaigns">02 Campaigns</button>
+    <button data-tab="tasks">03 Tasks</button>
+    <button data-tab="data">04 Data &amp; targets</button>
+    <button data-tab="log">05 Decisions &amp; log</button>
+  </nav>
+  <div class="asof">
+    <span class="mono dim">AS OF</span>
+    <input type="date" id="asof">
+    <select id="asofQuick" title="Jump to a checkpoint">
+      <option value="">jump…</option>
+      <option value="2025-02-15">T-8 wks</option>
+      <option value="2025-03-15">T-4 wks</option>
+      <option value="2025-04-05">T-1 wk</option>
+      <option value="2025-04-20">After event</option>
+    </select>
+  </div>
+</header>
+
+<div class="layout">
+<main id="main">
+  <!-- OVERVIEW -->
+  <section id="overview" class="tab on">
+    <div class="eyebrow">■ Where we stand <span id="ovSub" class="dim"></span></div>
+    <div class="kpis" id="kpis"></div>
+    <div class="grid2">
+      <div class="card">
+        <div class="eyebrow">■ Registrations vs target path</div>
+        <canvas id="pathChart" height="190"></canvas>
+        <div class="note" id="pathNote"></div>
+      </div>
+      <div class="card">
+        <div class="eyebrow">■ Funnel to date (all campaigns)</div>
+        <div id="funnel"></div>
+      </div>
+    </div>
+    <div class="grid2">
+      <div class="card">
+        <div class="eyebrow">■ Needs attention · scale / change / stop <span class="dim mono" id="hwin"></span></div>
+        <div id="alerts"></div>
+      </div>
+      <div class="card">
+        <div class="eyebrow">■ Campaigns at a glance</div>
+        <div id="glance"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- CAMPAIGNS -->
+  <section id="campaigns" class="tab">
+    <div class="eyebrow">■ Campaign performance and plan <span class="dim">edit status or planned budget inline · click a row for detail</span></div>
+    <div class="card"><div id="campTable"></div></div>
+    <div class="grid2">
+      <div class="card" id="campDetail"><div class="dim">Select a campaign above.</div></div>
+      <div class="card">
+        <div class="eyebrow">■ Budget what-if</div>
+        <div class="row">
+          <label>Move ₹ <input type="number" id="simAmt" value="20000" step="1000"></label>
+          <label>from <select id="simFrom"></select></label>
+          <label>to <select id="simTo"></select></label>
+          <button class="btn" id="simGo">Simulate</button>
+        </div>
+        <div id="simOut" class="note"></div>
+        <div class="note">Curve A(S) = A₀·(S/S₀)<sup>b</sup>, b = <span id="bval"></span> (2025 data, weak evidence: CI −0.07 to 0.89). Directional only.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TASKS -->
+  <section id="tasks" class="tab">
+    <div class="eyebrow">■ Execution board</div>
+    <form class="card row" id="taskForm">
+      <input name="title" placeholder="New task title" required style="flex:2">
+      <select name="campaign_id" id="taskCamp"></select>
+      <input name="owner_name" placeholder="Owner" list="owners">
+      <input name="due_date" type="date">
+      <select name="priority"><option>medium</option><option>high</option><option>low</option></select>
+      <button class="btn">Add task</button>
+    </form>
+    <datalist id="owners"></datalist>
+    <div class="kanban" id="kanban"></div>
+  </section>
+
+  <!-- DATA -->
+  <section id="data" class="tab">
+    <div class="grid2">
+      <div class="card">
+        <div class="eyebrow">■ Target versions (latest effective version applies)</div>
+        <div id="targets"></div>
+        <form id="targetForm" class="row wrap">
+          <input name="effective_at" type="date" required>
+          <input name="identified_external_people_goal" type="number" placeholder="Identified goal" required>
+          <input name="registration_goal" type="number" placeholder="Registration goal" required>
+          <input name="unique_external_visitors_goal" type="number" placeholder="Visitor goal" required>
+          <input name="marketing_budget_inr" type="number" placeholder="Budget ₹" required>
+          <input name="target_version" placeholder="Label" value="Revised in Growth Center">
+          <button class="btn">Add version</button>
+        </form>
+      </div>
+      <div class="card">
+        <div class="eyebrow">■ Scale / change / stop lines (from 2025 percentiles)</div>
+        <div id="thresholds"></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="eyebrow">■ Daily campaign activity · edits update every metric and the AI immediately</div>
+      <div class="row">
+        <select id="dailyCamp"></select>
+        <button class="btn ghost" id="resetBtn" title="Reload the original RISA dataset">Reset to original data</button>
+      </div>
+      <form id="dailyForm" class="row wrap">
+        <input name="activity_date" type="date" required>
+        <input name="impressions" type="number" placeholder="Impressions">
+        <input name="clicks" type="number" placeholder="Clicks">
+        <input name="landing_page_sessions" type="number" placeholder="LP sessions">
+        <input name="registration_starts" type="number" placeholder="Form starts">
+        <input name="marketing_spend_inr" type="number" placeholder="Spend ₹">
+        <button class="btn">Add day</button>
+      </form>
+      <div id="daily"></div>
+    </div>
+  </section>
+
+  <!-- LOG -->
+  <section id="log" class="tab">
+    <div class="grid2">
+      <div class="card">
+        <div class="eyebrow">■ Decision log</div>
+        <form id="decForm" class="row wrap">
+          <select name="campaign_id" id="decCamp"></select>
+          <select name="decision"><option>scale</option><option>hold</option><option>change</option><option>stop</option></select>
+          <input name="rationale" placeholder="Why (cite the number)" required style="flex:2">
+          <button class="btn">Log</button>
+        </form>
+        <div id="decisions"></div>
+      </div>
+      <div class="card">
+        <div class="eyebrow">■ Change history (audit)</div>
+        <div id="audit"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<aside id="chat">
+  <div class="chathead"><span class="mono">■ AI GROWTH ANALYST</span><span class="badge" id="prov"></span></div>
+  <div id="msgs"></div>
+  <div id="suggest">
+    <button>Are we on track, and what should I change this week?</button>
+    <button>Which campaign is the biggest bottleneck and why?</button>
+    <button>What if we move ₹20,000 from Paid Social to Student Referrals?</button>
+    <button>Which age group attends most?</button>
+  </div>
+  <form id="chatForm"><input id="chatIn" placeholder="Ask about campaigns, budgets, tasks…" autocomplete="off"><button class="btn">Ask</button></form>
+</aside>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>
