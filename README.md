@@ -2,6 +2,12 @@
 
 Chaudhari Jenishkumar, IIT (BHU) Varanasi
 
+## Live dashboard
+
+**[Open the RISA Growth Center](https://risa-c1bz.onrender.com)**
+
+The three-slide submission deck is [available here](strategy/RISA_Growth_APM_Deck.pdf); its editable source is [RISA_Growth_APM_Deck.pptx](strategy/RISA_Growth_APM_Deck.pptx).
+
 A working command centre for growing **actual attendance** at CampusFest. It covers four jobs:
 - **Measure:** the full funnel, KPIs per campaign, targets vs actuals, budget, and projections.
 - **Diagnose:** health signals that say scale, hold, change or stop, plus the bottleneck stage for each campaign.
@@ -12,37 +18,61 @@ An embedded **AI Growth Analyst** sits on the same live data and can turn an ins
 
 The 3-slide strategy deck and its README (research, assumptions, calculations) are in `strategy/`.
 
-## Run it (2 minutes)
+## Local setup
+
+Requires Python 3.12 or newer.
+
+### macOS / Linux
 
 ```bash
-export GROQ_API_KEY=...          # optional; create a free developer key at https://console.groq.com/keys
-./run.sh                          # installs requirements, serves http://localhost:8000
+git clone https://github.com/Jenish3119/RISA.git
+cd RISA
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-- On the first start, the database `data/growth_center.db` is built from the original RISA `Attendee Dataset.xlsx` (bundled in `data/`).
+### Windows PowerShell
+
+```powershell
+git clone https://github.com/Jenish3119/RISA.git
+cd RISA
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+Open <http://localhost:8000>. On first start, `data/growth_center.db` is initialized from the bundled RISA attendee workbook in `data/`.
+
+For the optional AI analyst, set `GROQ_API_KEY` in the shell environment before starting the server. Create a key at [Groq Console](https://console.groq.com/keys); do not put it in a source file, README, or commit. The default model is `openai/gpt-oss-20b`; optionally set `GROQ_MODEL` to another available Groq model and `GROQ_TIMEOUT` to a request timeout in seconds (default 30). With no key, the dashboard remains usable and chat uses the labelled rules fallback.
+
+For Windows PowerShell, set a local key for that terminal session with `$env:GROQ_API_KEY = '<your key>'` before launching. Treat the placeholder as a prompt only; never commit a real value. Alternatively, `./run.sh` installs dependencies and starts the app on port 8000 on macOS/Linux.
+
 - **Data & targets → Reset to original data** restores that original state at any time.
-- **Without an AI key,** the analyst runs in a labelled *rules mode*. With `GROQ_API_KEY`, tool calls use Groq's OpenAI-compatible endpoint (`GROQ_MODEL`, default `openai/gpt-oss-20b`). Keys belong in environment variables, never source files.
 - **Docker:** `docker build -t growth-center . && docker run -p 8000:8000 -e GROQ_API_KEY="$GROQ_API_KEY" growth-center`.
-- **Tests:** `python3 tests/test_app.py`. They check:
-  - the audited 2025 numbers
-  - that no future data leaks into an earlier snapshot
-  - that edits flow into the analytics
-  - that the SQL tool is read-only
-  - that the AI proposes, then waits for confirmation before it writes
+- **Tests:** install the test runner with `python -m pip install pytest`, then run `python -m pytest -q tests`. The suite covers audited metrics, no future-data leakage, edits and SQL safety, Groq request/response handling, and confirmation-gated AI actions. Optional live Groq and PostgreSQL integration tests run only when `GROQ_API_KEY` or `TEST_DATABASE_URL` is available in the test environment.
 
 ## Render deployment and persistence
 
-`render.yaml` prepares a free Render web service and requests `GROQ_API_KEY`, `DATABASE_URL` and `APP_ADMIN_TOKEN` as dashboard-managed secrets. Set `APP_ADMIN_TOKEN` to a long random value; public edits are disabled on Render until it is set. The dashboard asks for the token when the first edit is made and keeps it in tab-only session storage. Do not commit secret values.
+`render.yaml` configures the free Render web service. Set `GROQ_API_KEY`, `DATABASE_URL` (optional), and `APP_ADMIN_TOKEN` in the Render service's environment settings; these are secrets and must never be committed. `APP_ADMIN_TOKEN` should be a long random value. On Render, all API write requests—including chatbot requests—require this token. The dashboard prompts for it and keeps it in tab-only session storage.
 
-Render's free web service filesystem is ephemeral, and free Render Postgres expires after 30 days. To keep edits across restarts without paying Render, create a free-tier external Postgres database (for example Neon or Supabase), copy its connection URL into `DATABASE_URL` in Render, and redeploy. The app uses Postgres when this variable is set and local SQLite otherwise. Without an external Postgres URL, hosted edits will reset when Render restarts or spins down.
+### Evaluator access
 
-The Postgres option uses `psycopg` and initializes the schema and source workbook on first start. The workbook remains the reset source; operational edits and chat history live in Postgres.
+- Open the live dashboard above; viewing dashboard data does not require a token.
+- To use chat or save any changes, enter the evaluator token when the dashboard prompts for it. Request `APP_ADMIN_TOKEN` from the candidate directly through a secure channel if it has not already been provided. **Do not request or share `GROQ_API_KEY`; it is only for the server.**
+- Chat actions remain proposals until the evaluator confirms them in the UI.
+
+### SQLite persistence limitation
+
+With `DATABASE_URL` unset, the app stores operational edits and chat history in the local file `data/growth_center.db` (SQLite). The Render free web service has an ephemeral filesystem: local file changes, including this database, are lost when the service redeploys, restarts, or spins down. The bundled workbook is imported again as the initial state, but previous edits and chat history do not survive. This deployment uses the existing SQLite setup; the app also supports PostgreSQL through `DATABASE_URL` when a persistent database is configured. See [Render's free service limitations](https://render.com/docs/free).
 
 ## How it works
 
 | Layer | What it does |
 |---|---|
-| `app/db.py` | Loads the source tables, de-duplicating on their stable IDs as the RISA Read-me requires. Adds the management tables: campaign plan and status, tasks, decisions, thresholds, chat, pending actions and an audit log. SQLite. |
+| `app/db.py` | Loads the source tables, de-duplicating on their stable IDs as the RISA readme requires. Adds management tables for campaigns, tasks, decisions, thresholds, chat, pending actions, and audit; uses SQLite locally or PostgreSQL when `DATABASE_URL` is set. |
 | `app/metrics.py` | Computes every number live for a chosen **as-of date**: the end of that day in IST, with no later outcome leaking in. See the definitions below. |
 | `app/agent.py` | The AI analyst, described below. |
 | `app/main.py` | REST API (FastAPI). |
@@ -106,19 +136,19 @@ Each proposal shows as a card with **Confirm / Reject** buttons, or you can repl
 5. Ask: *"Which age group attends most?"* The analyst says the data has no ages and explains what would be needed.
 6. Change the data: edit a day's spend in **Data & targets**, or add a new target version. The KPIs, the health signals and the next AI answer all reflect the change.
 
-## Tools used and what was reused
+## Credits and reused components
 
-- **Python:** FastAPI, pandas, SQLite.
-- **Front end:** plain JS with Chart.js (MIT).
-- **Fonts:** Geist and Geist Mono (OFL).
-- **AI:** Groq API (optional; rules mode works without a key).
-- **Building this app:** Claude, an AI assistant from Anthropic.
+- **RISA source material:** The attendee workbook and strategy assignment materials supplied for this project are the source for the dashboard dataset, definitions, and campaign assumptions. The original author credit, **Advait Pathak, IIT (BHU) Varanasi**, remains in [`strategy/README_strategy.md`](strategy/README_strategy.md); the submitted deck names the candidate as **Chaudhari Jenishkumar**.
+- **Application code:** The FastAPI backend, metrics, SQLite/PostgreSQL storage layer, dashboard integration, and Groq tool orchestration were developed for this assignment. AI-assisted development used Claude (Anthropic) and OpenAI Codex.
+- **Chart.js 4.6.2:** vendored in [`static/vendor/chart.umd.js`](static/vendor/chart.umd.js), copyright Chart.js Contributors, MIT License (notice is in the bundle; [project site](https://www.chartjs.org/)).
+- **Geist and Geist Mono:** bundled fonts by The Geist Project Authors, SIL Open Font License 1.1 ([license](https://github.com/vercel/geist-font/blob/main/LICENSE.TXT)).
+- **Python dependencies:** FastAPI, Uvicorn, pandas, openpyxl, and optional psycopg are listed in [`requirements.txt`](requirements.txt) and remain under their respective upstream licenses.
 
-The metric definitions and thresholds come from my own analysis (summarised in `strategy/README_strategy.md`). All code was written for this assignment, and the numbers were verified against that analysis (see `tests/`).
+The metric definitions and thresholds are summarized in `strategy/README_strategy.md` and are implemented in this app. The strategy notes retain their original author attribution and document the use of the author's own HiLabs deck helper code during deck production; those helper files are not part of this application.
 
 ## Known limitations
 
-- **SQLite with a single process,** which is fine for a team-sized tool. For a hosted multi-user deployment, point it at Postgres (Supabase).
-- **Rules mode is basic.** Full question-answering needs an AI key.
+- **SQLite uses one application process and is ephemeral on Render Free.** See the persistence note above. A persistent database must be configured separately if operational changes need to survive restarts.
+- **Rules mode is basic.** Full question-answering needs a valid Groq API key and an available model; API failures are logged server-side without recording prompts or credentials.
 - **The data is synthetic,** with single-touch attribution. Projections rely on 2025 rates and a weak elasticity estimate.
-- **No authentication.** That is fine for a demo, but not for production.
+- **Evaluator writes require a shared admin token.** The token is not bundled with the repository and must be shared securely.
