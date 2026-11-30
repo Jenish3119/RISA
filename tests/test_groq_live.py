@@ -1,8 +1,6 @@
 """Opt-in tests against Groq. Set GROQ_API_KEY in the environment; never put it in test output."""
 import os
 import tempfile
-import json
-
 import pytest
 
 from app import agent, db
@@ -10,16 +8,15 @@ from app import agent, db
 
 @pytest.mark.skipif(not os.environ.get("GROQ_API_KEY"), reason="GROQ_API_KEY is not configured")
 def test_live_groq_data_answer_and_followup():
-    import urllib.request
+    groq = pytest.importorskip("groq")
 
     model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
-    request = urllib.request.Request(
-        "https://api.groq.com/openai/v1/models",
-        headers={"Authorization": f"Bearer {os.environ['GROQ_API_KEY']}", "Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(request, timeout=15) as response:
-        models = json.load(response).get("data", [])
-    assert any(item.get("id") == model for item in models)
+    client = groq.Groq(api_key=os.environ["GROQ_API_KEY"], timeout=15, max_retries=0)
+    try:
+        models = client.models.list()
+        assert any(item.id == model for item in models.data)
+    finally:
+        client.close()
 
     old_url, old_path = db.DATABASE_URL, db.DB_PATH
     db.DATABASE_URL = ""

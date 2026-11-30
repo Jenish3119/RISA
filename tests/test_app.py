@@ -1,7 +1,7 @@
 """Smoke tests: metrics reproduce the audited 2025 numbers, edits flow into analytics, the agent loop works with a mocked LLM,
 and writes need confirmation. Run: python -m pytest -q tests (or python tests/test_app.py)."""
-import os, sys, json, tempfile, io, logging
-import socket
+import os, sys, json, tempfile, logging
+from types import SimpleNamespace
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ["GC_DB"] = os.path.join(tempfile.mkdtemp(), "t.db")
 from app import db, metrics as M, agent
@@ -56,16 +56,22 @@ def test_groq_loop_and_confirmation(monkeypatch=None):
         {"choices": [{"message": {"role": "assistant", "content": None, "reasoning": "Another private extension.", "tool_calls": [{"id": "call_2", "type": "function", "function": {"name": "get_overview", "arguments": "{\"as_of\":\"2025-04-20\"}"}}]}}]},
         {"choices": [{"message": {"role": "assistant", "content": "There were 2,800 registrations against a goal of 3,200."}}]},
     ])
-    requests, timeouts = [], []
-    class R(io.BytesIO):
-        def __enter__(self): return self
-        def __exit__(self, *a): pass
-    orig = agent.urllib.request.urlopen
-    def fake_urlopen(req, timeout=0):
-        requests.append(json.loads(req.data))
+    requests, timeouts, clients = [], [], []
+    class FakeClient:
+        def __init__(self, timeout):
+            self.timeout = timeout
+            self.closed = False
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            clients.append(self)
+        def create(self, **body):
+            requests.append(body)
+            return next(calls)
+        def close(self): self.closed = True
+    factory = agent._create_groq_client
+    def create_client(api_key, timeout):
         timeouts.append(timeout)
-        return R(json.dumps(next(calls)).encode())
-    agent.urllib.request.urlopen = fake_urlopen
+        return FakeClient(timeout)
+    agent._create_groq_client = create_client
     os.environ["GROQ_API_KEY"] = "test"
     try:
         n0 = con.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
@@ -84,17 +90,23 @@ def test_groq_loop_and_confirmation(monkeypatch=None):
         assert replayed.index(assistant_tool_msg) < next(i for i,m in enumerate(replayed) if m.get("role") == "tool")
         assert any(m.get("role") == "assistant" and m.get("content") == "I proposed a task. Confirm to add it." for m in requests[2]["messages"])
     finally:
-        agent.urllib.request.urlopen = orig; del os.environ["GROQ_API_KEY"]
+        agent._create_groq_client = factory; del os.environ["GROQ_API_KEY"]
+    assert clients and all(client.closed for client in clients)
 
 
 def test_groq_http_failure_is_logged_without_credentials(caplog):
     secret = "gsk_test_do_not_log"
     os.environ["GROQ_API_KEY"] = secret
-    original = agent.urllib.request.urlopen
-    body = json.dumps({"error": {"type": "authentication_error", "code": "invalid_api_key", "message": f"Bearer {secret}"}}).encode()
-    def fail(req, timeout=0):
-        raise agent.urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {"x-request-id": "req-safe", "retry-after": "0"}, io.BytesIO(body))
-    agent.urllib.request.urlopen = fail
+    original = agent._create_groq_client
+    class AuthenticationError(Exception):
+        status_code = 401
+        body = {"error": {"type": "authentication_error", "code": "invalid_api_key", "message": f"Bearer {secret}"}}
+        response = SimpleNamespace(headers={"x-request-id": "req-safe", "retry-after": "0"})
+        def close(self): pass
+    class Client:
+        chat = SimpleNamespace(completions=SimpleNamespace(create=lambda **kwargs: (_ for _ in ()).throw(AuthenticationError())))
+        def close(self): pass
+    agent._create_groq_client = lambda api_key, timeout: Client()
     try:
         with caplog.at_level(logging.WARNING, logger=agent.__name__):
             result = agent.chat(con, "safe-error", "What is our registration count?", "2025-04-20")
@@ -102,18 +114,21 @@ def test_groq_http_failure_is_logged_without_credentials(caplog):
         assert "status=401" in caplog.text and "invalid_api_key" in caplog.text
         assert secret not in caplog.text and "What is our registration count?" not in caplog.text
     finally:
-        agent.urllib.request.urlopen = original
+        agent._create_groq_client = original
         del os.environ["GROQ_API_KEY"]
 
 
 def test_groq_rate_limit_is_logged_with_retry_after(caplog):
     os.environ["GROQ_API_KEY"] = "gsk_test_do_not_log"
-    original = agent.urllib.request.urlopen
-    def fail(req, timeout=0):
-        raise agent.urllib.error.HTTPError(req.full_url, 429, "Too Many Requests",
-                                           {"retry-after": "3", "x-request-id": "req-rate"},
-                                           io.BytesIO(b'{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded"}}'))
-    agent.urllib.request.urlopen = fail
+    original = agent._create_groq_client
+    class RateLimitError(Exception):
+        status_code = 429
+        body = {"error": {"type": "rate_limit_error", "code": "rate_limit_exceeded"}}
+        response = SimpleNamespace(headers={"retry-after": "3", "x-request-id": "req-rate"})
+    class Client:
+        chat = SimpleNamespace(completions=SimpleNamespace(create=lambda **kwargs: (_ for _ in ()).throw(RateLimitError())))
+        def close(self): pass
+    agent._create_groq_client = lambda api_key, timeout: Client()
     try:
         with caplog.at_level(logging.WARNING, logger=agent.__name__):
             result = agent.chat(con, "rate-limit", "What is our registration count?", "2025-04-20")
@@ -121,26 +136,43 @@ def test_groq_rate_limit_is_logged_with_retry_after(caplog):
         assert "status=429" in caplog.text and "retry_after=3" in caplog.text
         assert "gsk_test_do_not_log" not in caplog.text
     finally:
-        agent.urllib.request.urlopen = original
+        agent._create_groq_client = original
         del os.environ["GROQ_API_KEY"]
 
 
 def test_groq_timeout_is_logged_and_falls_back(caplog):
     os.environ["GROQ_API_KEY"] = "gsk_test_do_not_log"
-    original = agent.urllib.request.urlopen
-    def timeout(req, timeout=0):
-        raise agent.urllib.error.URLError(socket.timeout("private timeout detail"))
-    agent.urllib.request.urlopen = timeout
+    original = agent._create_groq_client
+    class APITimeoutError(Exception): pass
+    class Client:
+        chat = SimpleNamespace(completions=SimpleNamespace(create=lambda **kwargs: (_ for _ in ()).throw(APITimeoutError())))
+        def close(self): pass
+    agent._create_groq_client = lambda api_key, timeout: Client()
     try:
         with caplog.at_level(logging.WARNING, logger=agent.__name__):
             result = agent.chat(con, "timeout", "How many registrations?", "2025-04-20")
         assert result["provider"] == "rules"
-        assert "failure=timeout" in caplog.text
+        assert "category=timeout" in caplog.text
         assert "gsk_test_do_not_log" not in caplog.text
         assert "How many registrations?" not in caplog.text
     finally:
-        agent.urllib.request.urlopen = original
+        agent._create_groq_client = original
         del os.environ["GROQ_API_KEY"]
+
+
+def test_groq_403_diagnostic_distinguishes_model_and_edge_restrictions():
+    class SDKError(Exception):
+        def __init__(self, status, body, headers):
+            self.status_code = status
+            self.body = body
+            self.response = SimpleNamespace(headers=headers)
+
+    model_error = SDKError(403, {"error": {"type": "permission_error", "message": "This model is not available to this project."}},
+                           {"x-request-id": "req-model"})
+    edge_error = SDKError(403, "<html>Cloudflare access denied</html>",
+                          {"content-type": "text/html", "server": "cloudflare", "cf-ray": "ray-test"})
+    assert agent._groq_error_details(model_error)[1] == "model_permission"
+    assert agent._groq_error_details(edge_error)[1] == "edge_or_network_restriction"
 
 if __name__ == "__main__":
     for k, f in list(globals().items()):

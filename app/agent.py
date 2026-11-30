@@ -4,7 +4,7 @@ confirmation (a button in the UI, or a plain "yes"/"confirm" reply in chat).
 
 Provider: Groq (GROQ_API_KEY, with a free developer tier).
 Without a key it falls back to a small rules engine that uses the same tools, and says so."""
-import os, re, json, sqlite3, datetime as dt, urllib.request, urllib.error, logging, socket
+import os, re, json, sqlite3, datetime as dt, logging
 from . import metrics as M
 from .db import now, audit, get_setting
 
@@ -264,20 +264,102 @@ def _safe_log_value(value, limit=100):
     return value[:limit]
 
 
+def _create_groq_client(api_key, timeout):
+    """Create the supported Groq client; leave endpoint and access policy at provider defaults."""
+    from groq import Groq
+    return Groq(api_key=api_key, timeout=timeout, max_retries=0)
+
+
+def _completion_dict(completion):
+    if isinstance(completion, dict):
+        return completion
+    if hasattr(completion, "model_dump"):
+        return completion.model_dump(exclude_none=False)
+    if hasattr(completion, "dict"):
+        return completion.dict(exclude_none=False)
+    raise TypeError("Unexpected Groq SDK response type")
+
+
+def _groq_error_details(error):
+    """Classify SDK errors using status and response metadata without logging body text."""
+    status = getattr(error, "status_code", None)
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", {}) or {}
+    body = getattr(error, "body", None)
+    if body is None and response is not None:
+        try:
+            body = response.json()
+        except Exception:
+            body = getattr(response, "text", "")
+
+    detail = body.get("error", body) if isinstance(body, dict) else {}
+    if not isinstance(detail, dict):
+        detail = {}
+    error_type = _safe_log_value(detail.get("type"))
+    error_code = _safe_log_value(detail.get("code"))
+    message = str(detail.get("message", "")).lower() if detail else ""
+    if isinstance(body, bytes):
+        raw_body = body.decode("utf-8", errors="ignore").lower()
+    else:
+        raw_body = body.lower() if isinstance(body, str) else ""
+    server = str(headers.get("server", "")).lower()
+    content_type = str(headers.get("content-type", "")).lower()
+    has_edge_markers = "cloudflare" in server or "text/html" in content_type or any(
+        marker in raw_body for marker in ("cloudflare", "cf-chl-", "attention required", "error 1020")
+    )
+    if status == 401 or type(error).__name__ == "AuthenticationError":
+        category = "authentication"
+    elif status == 403 and has_edge_markers:
+        category = "edge_or_network_restriction"
+    elif status == 403 and re.search(
+        r"model.{0,80}(?:permission|access|available|not found|does not exist|unavailable|not enabled|unsupported)|"
+        r"(?:permission|access).{0,80}model", message
+    ):
+        category = "model_permission"
+    elif status == 403 and isinstance(body, dict):
+        category = "provider_permission"
+    elif status == 403:
+        category = "forbidden_response_unclassified"
+    elif status == 429:
+        category = "rate_limit"
+    elif "timeout" in type(error).__name__.lower():
+        category = "timeout"
+    elif "connection" in type(error).__name__.lower():
+        category = "network_connection"
+    else:
+        category = "sdk_error"
+
+    request_id = "unknown"
+    for header in ("x-request-id", "request-id", "cf-ray"):
+        if headers.get(header):
+            request_id = _safe_log_value(headers[header])
+            break
+    retry_after = _safe_log_value(headers.get("retry-after", ""), 40) if headers else ""
+    return status or "unknown", category, error_type, error_code, request_id, retry_after
+
+
 def _groq_loop(ctx, system, history, user_msg, max_steps=8):
-    """Groq's OpenAI-compatible tool-call API; tools execute locally and remain confirmation-gated."""
+    """Groq's official SDK tool-call loop; local tools remain confirmation-gated."""
     key = os.environ["GROQ_API_KEY"]
     model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
     ctx.model = model
+    try:
+        timeout = max(5, min(90, int(os.environ.get("GROQ_TIMEOUT", "30"))))
+    except (TypeError, ValueError):
+        timeout = 30
+    client = _create_groq_client(key, timeout)
+    try:
+        return _groq_loop_with_client(client, ctx, system, history, user_msg, model, max_steps)
+    finally:
+        client.close()
+
+
+def _groq_loop_with_client(client, ctx, system, history, user_msg, model, max_steps):
     tools = [{"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
              for t in TOOLS]
     messages = [{"role": "system", "content": system}]
     messages.extend({"role": h["role"], "content": h["content"]} for h in history)
     messages.append({"role": "user", "content": user_msg})
-    try:
-        timeout = max(5, min(90, int(os.environ.get("GROQ_TIMEOUT", "30"))))
-    except (TypeError, ValueError):
-        timeout = 30
     for step in range(max_steps):
         body = {
             "model": model,
@@ -291,37 +373,15 @@ def _groq_loop(ctx, system, history, user_msg, max_steps=8):
             "temperature": 0.2,
             "max_completion_tokens": 2048,
         }
-        req = urllib.request.Request("https://api.groq.com/openai/v1/chat/completions", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                out = json.loads(r.read())
-        except urllib.error.HTTPError as e:
-            # Log only coarse response metadata; never log body text, prompts, headers, or credentials.
-            error_code = error_type = "unknown"
-            try:
-                payload = json.loads(e.read())
-                detail = payload.get("error", {}) if isinstance(payload, dict) else {}
-                if isinstance(detail, dict):
-                    error_code = _safe_log_value(detail.get("code"), 80)
-                    error_type = _safe_log_value(detail.get("type"), 80)
-            except (ValueError, OSError):
-                pass
+            out = _completion_dict(client.chat.completions.create(**body))
+        except Exception as e:
+            status, category, error_type, error_code, request_id, retry_after = _groq_error_details(e)
             logger.warning(
-                "Groq request rejected model=%s status=%s error_type=%s error_code=%s request_id=%s retry_after=%s step=%s",
-                model, e.code, error_type, error_code,
-                _safe_log_value(e.headers.get("x-request-id"), 100) if e.headers else "unknown",
-                _safe_log_value(e.headers.get("retry-after", ""), 40) if e.headers else "", step + 1,
+                "Groq SDK request failed model=%s category=%s status=%s error_type=%s error_code=%s request_id=%s retry_after=%s step=%s",
+                model, category, status, error_type, error_code, request_id, retry_after, step + 1,
             )
-            raise RuntimeError(f"Groq API request failed (HTTP {e.code}; {error_code}).") from None
-        except (urllib.error.URLError, TimeoutError, socket.timeout) as e:
-            reason = getattr(e, "reason", e)
-            failure = "timeout" if isinstance(reason, (TimeoutError, socket.timeout)) else type(reason).__name__
-            logger.warning("Groq transport failed model=%s failure=%s step=%s timeout_seconds=%s", model, failure, step + 1, timeout)
-            raise RuntimeError(f"Groq API connection failed ({failure}).") from None
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            logger.warning("Groq returned invalid JSON model=%s step=%s", model, step + 1)
-            raise RuntimeError("Groq API returned an invalid response.") from None
+            raise RuntimeError(f"Groq API request failed ({category}; HTTP {status}).") from None
 
         choices = out.get("choices") if isinstance(out, dict) else None
         if not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get("message"), dict):
@@ -473,7 +533,7 @@ def chat(con, session_id, message, as_of):
             answer = _rules(ctx, message)
     except Exception as e:
         # No exception message, request body, or key: HTTP libraries can include sensitive data there.
-        logger.exception("Groq chat failed model=%s error_type=%s", ctx.model or "unknown", type(e).__name__)
+        logger.error("Groq chat failed model=%s error_type=%s", ctx.model or "unknown", type(e).__name__)
         answer = _rules(ctx, message)
         prov = "rules"
     return _save(con, session_id, answer, ctx, provider_used=prov)
