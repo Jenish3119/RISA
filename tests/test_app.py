@@ -38,6 +38,7 @@ def test_postgres_sql_translation():
     class FakeRaw:
         def __init__(self): self.query = None
         def execute(self, query, params=()): self.query = (query, params); return self
+        def cursor(self): return self
     pg = db.PostgresConnection.__new__(db.PostgresConnection)
     pg.raw = FakeRaw()
     pg.execute("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT)")
