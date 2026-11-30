@@ -4,11 +4,12 @@ confirmation (a button in the UI, or a plain "yes"/"confirm" reply in chat).
 
 Provider: Groq (GROQ_API_KEY, with a free developer tier).
 Without a key it falls back to a small rules engine that uses the same tools, and says so."""
-import os, re, json, sqlite3, datetime as dt, urllib.request, urllib.error
+import os, re, json, sqlite3, datetime as dt, urllib.request, urllib.error, logging, socket
 from . import metrics as M
 from .db import now, audit, get_setting
 
 MAX_ROWS = 200
+logger = logging.getLogger(__name__)
 
 # ------------------------------------------------------------------ data dictionary (also tells the model what is NOT in the data)
 DICTIONARY = {
@@ -252,6 +253,17 @@ def _clip(obj, n=12000):
     return s if len(s) <= n else s[:n] + ' …"(truncated; narrow the query)"'
 
 
+def _safe_log_value(value, limit=100):
+    """Strip credential-shaped values from metadata supplied by an HTTP response."""
+    value = str(value or "unknown")
+    secret = os.environ.get("GROQ_API_KEY", "")
+    if secret:
+        value = value.replace(secret, "[redacted]")
+    value = re.sub(r"(?i)Bearer\s+\S+", "Bearer [redacted]", value)
+    value = re.sub(r"\bgsk_[A-Za-z0-9_-]+", "[redacted]", value)
+    return value[:limit]
+
+
 def _groq_loop(ctx, system, history, user_msg, max_steps=8):
     """Groq's OpenAI-compatible tool-call API; tools execute locally and remain confirmation-gated."""
     key = os.environ["GROQ_API_KEY"]
@@ -262,31 +274,113 @@ def _groq_loop(ctx, system, history, user_msg, max_steps=8):
     messages = [{"role": "system", "content": system}]
     messages.extend({"role": h["role"], "content": h["content"]} for h in history)
     messages.append({"role": "user", "content": user_msg})
-    for _ in range(max_steps):
-        body = {"model": model, "messages": messages, "tools": tools, "tool_choice": "auto", "temperature": 0.2}
+    try:
+        timeout = max(5, min(90, int(os.environ.get("GROQ_TIMEOUT", "30"))))
+    except (TypeError, ValueError):
+        timeout = 30
+    for step in range(max_steps):
+        body = {
+            "model": model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": "auto",
+            # GPT-OSS 20B supports local tool calls but not parallel tool calls on Groq.
+            "parallel_tool_calls": False,
+            # Avoid returning private reasoning content that must not be replayed as chat history.
+            "include_reasoning": False,
+            "temperature": 0.2,
+            "max_completion_tokens": 2048,
+        }
         req = urllib.request.Request("https://api.groq.com/openai/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
         try:
-            with urllib.request.urlopen(req, timeout=int(os.environ.get("GROQ_TIMEOUT", "30"))) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 out = json.loads(r.read())
         except urllib.error.HTTPError as e:
-            # Do not include response bodies or credentials in user-visible errors.
-            raise RuntimeError(f"Groq API request failed (HTTP {e.code}).") from None
-        choice = (out.get("choices") or [{}])[0]
-        msg = choice.get("message") or {}
+            # Log only coarse response metadata; never log body text, prompts, headers, or credentials.
+            error_code = error_type = "unknown"
+            try:
+                payload = json.loads(e.read())
+                detail = payload.get("error", {}) if isinstance(payload, dict) else {}
+                if isinstance(detail, dict):
+                    error_code = _safe_log_value(detail.get("code"), 80)
+                    error_type = _safe_log_value(detail.get("type"), 80)
+            except (ValueError, OSError):
+                pass
+            logger.warning(
+                "Groq request rejected model=%s status=%s error_type=%s error_code=%s request_id=%s retry_after=%s step=%s",
+                model, e.code, error_type, error_code,
+                _safe_log_value(e.headers.get("x-request-id"), 100) if e.headers else "unknown",
+                _safe_log_value(e.headers.get("retry-after", ""), 40) if e.headers else "", step + 1,
+            )
+            raise RuntimeError(f"Groq API request failed (HTTP {e.code}; {error_code}).") from None
+        except (urllib.error.URLError, TimeoutError, socket.timeout) as e:
+            reason = getattr(e, "reason", e)
+            failure = "timeout" if isinstance(reason, (TimeoutError, socket.timeout)) else type(reason).__name__
+            logger.warning("Groq transport failed model=%s failure=%s step=%s timeout_seconds=%s", model, failure, step + 1, timeout)
+            raise RuntimeError(f"Groq API connection failed ({failure}).") from None
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            logger.warning("Groq returned invalid JSON model=%s step=%s", model, step + 1)
+            raise RuntimeError("Groq API returned an invalid response.") from None
+
+        choices = out.get("choices") if isinstance(out, dict) else None
+        if not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get("message"), dict):
+            logger.warning("Groq response shape invalid model=%s step=%s response_id=%s", model, step + 1,
+                           str(out.get("id", "unknown"))[:100] if isinstance(out, dict) else "unknown")
+            raise RuntimeError("Groq API returned an incomplete response.")
+        choice = choices[0]
+        msg = choice["message"]
         calls = msg.get("tool_calls") or []
         if not calls:
-            return (msg.get("content") or "(no answer)").strip()
-        messages.append(msg)
+            content = msg.get("content")
+            if isinstance(content, list):
+                content = "\n".join(part.get("text", "") for part in content if isinstance(part, dict))
+            if not isinstance(content, str) or not content.strip():
+                refusal = msg.get("refusal")
+                if isinstance(refusal, str) and refusal.strip():
+                    return refusal.strip()
+                logger.warning("Groq response had no answer or tool calls model=%s step=%s finish_reason=%s",
+                               model, step + 1, choice.get("finish_reason", "unknown"))
+                raise RuntimeError("Groq API returned no answer.")
+            return content.strip()
+
+        # Replay only the OpenAI-compatible assistant fields. Groq's GPT-OSS `reasoning`
+        # extension is intentionally not included in the next request's conversation.
+        assistant_message = {"role": "assistant"}
+        if isinstance(msg.get("content"), str) or msg.get("content") is None:
+            assistant_message["content"] = msg.get("content")
+        assistant_message["tool_calls"] = []
+        tool_messages = []
         for call in calls:
+            if not isinstance(call, dict):
+                continue
             fn = call.get("function") or {}
+            call_id, name = call.get("id"), fn.get("name")
+            if not call_id or not name:
+                logger.warning("Groq returned malformed tool call model=%s step=%s", model, step + 1)
+                continue
             try:
                 args = json.loads(fn.get("arguments") or "{}")
+                if not isinstance(args, dict):
+                    raise ValueError("arguments must be an object")
             except (TypeError, ValueError):
+                logger.warning("Groq returned invalid tool arguments model=%s tool=%s step=%s", model, str(name)[:80], step + 1)
                 args = {}
-            result = run_tool(ctx, fn.get("name"), args)
-            ctx.trace.append({"tool": fn.get("name"), "args": args})
-            messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": _clip(result)})
+                result = {"error": "Tool arguments were not valid JSON. Please retry with valid arguments."}
+            else:
+                result = run_tool(ctx, name, args)
+                ctx.trace.append({"tool": name, "args": args})
+            assistant_message["tool_calls"].append({
+                "id": call_id, "type": "function", "function": {
+                    "name": name, "arguments": json.dumps(args, separators=(",", ":")),
+                },
+            })
+            tool_messages.append({"role": "tool", "tool_call_id": call_id, "content": _clip(result)})
+        if not assistant_message["tool_calls"]:
+            logger.warning("Groq returned no usable tool calls model=%s step=%s", model, step + 1)
+            raise RuntimeError("Groq API returned unusable tool calls.")
+        messages.append(assistant_message)
+        messages.extend(tool_messages)
     return "I stopped after too many tool steps. Please narrow the question."
 
 
@@ -378,6 +472,8 @@ def chat(con, session_id, message, as_of):
         else:
             answer = _rules(ctx, message)
     except Exception as e:
+        # No exception message, request body, or key: HTTP libraries can include sensitive data there.
+        logger.exception("Groq chat failed model=%s error_type=%s", ctx.model or "unknown", type(e).__name__)
         answer = _rules(ctx, message)
         prov = "rules"
     return _save(con, session_id, answer, ctx, provider_used=prov)

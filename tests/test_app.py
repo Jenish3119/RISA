@@ -1,6 +1,7 @@
 """Smoke tests: metrics reproduce the audited 2025 numbers, edits flow into analytics, the agent loop works with a mocked LLM,
 and writes need confirmation. Run: python -m pytest -q tests (or python tests/test_app.py)."""
-import os, sys, json, tempfile, io
+import os, sys, json, tempfile, io, logging
+import socket
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ["GC_DB"] = os.path.join(tempfile.mkdtemp(), "t.db")
 from app import db, metrics as M, agent
@@ -50,14 +51,21 @@ def test_postgres_sql_translation():
 
 def test_groq_loop_and_confirmation(monkeypatch=None):
     calls = iter([
-        {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "propose_task", "arguments": json.dumps({"title": "Pause paid set B", "campaign_id": "C02", "rationale": "CPR above stop line"})}}]}}]},
+        {"choices": [{"message": {"role": "assistant", "content": None, "reasoning": "Do not replay this private extension.", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "propose_task", "arguments": json.dumps({"title": "Pause paid set B", "campaign_id": "C02", "rationale": "CPR above stop line"})}}]}}]},
         {"choices": [{"message": {"role": "assistant", "content": "I proposed a task. Confirm to add it."}}]},
+        {"choices": [{"message": {"role": "assistant", "content": None, "reasoning": "Another private extension.", "tool_calls": [{"id": "call_2", "type": "function", "function": {"name": "get_overview", "arguments": "{\"as_of\":\"2025-04-20\"}"}}]}}]},
+        {"choices": [{"message": {"role": "assistant", "content": "There were 2,800 registrations against a goal of 3,200."}}]},
     ])
+    requests, timeouts = [], []
     class R(io.BytesIO):
         def __enter__(self): return self
         def __exit__(self, *a): pass
     orig = agent.urllib.request.urlopen
-    agent.urllib.request.urlopen = lambda req, timeout=0: R(json.dumps(next(calls)).encode())
+    def fake_urlopen(req, timeout=0):
+        requests.append(json.loads(req.data))
+        timeouts.append(timeout)
+        return R(json.dumps(next(calls)).encode())
+    agent.urllib.request.urlopen = fake_urlopen
     os.environ["GROQ_API_KEY"] = "test"
     try:
         n0 = con.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
@@ -65,8 +73,74 @@ def test_groq_loop_and_confirmation(monkeypatch=None):
         assert r["proposals"] and con.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == n0  # not created yet
         r2 = agent.chat(con, "s1", "yes", "2025-03-15")
         assert r2["applied"][0]["applied"] and con.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == n0 + 1
+        followup = agent.chat(con, "s1", "How many registrations against goal?", "2025-04-20")
+        assert followup["provider"] == "groq" and followup["trace"][0]["tool"] == "get_overview"
+        assert "2,800 registrations" in followup["answer"]
+        assert requests[0]["parallel_tool_calls"] is False and requests[0]["include_reasoning"] is False
+        assert all(5 <= timeout <= 90 for timeout in timeouts)
+        replayed = requests[1]["messages"]
+        assistant_tool_msg = next(m for m in replayed if m.get("role") == "assistant" and m.get("tool_calls"))
+        assert "reasoning" not in assistant_tool_msg
+        assert replayed.index(assistant_tool_msg) < next(i for i,m in enumerate(replayed) if m.get("role") == "tool")
+        assert any(m.get("role") == "assistant" and m.get("content") == "I proposed a task. Confirm to add it." for m in requests[2]["messages"])
     finally:
         agent.urllib.request.urlopen = orig; del os.environ["GROQ_API_KEY"]
+
+
+def test_groq_http_failure_is_logged_without_credentials(caplog):
+    secret = "gsk_test_do_not_log"
+    os.environ["GROQ_API_KEY"] = secret
+    original = agent.urllib.request.urlopen
+    body = json.dumps({"error": {"type": "authentication_error", "code": "invalid_api_key", "message": f"Bearer {secret}"}}).encode()
+    def fail(req, timeout=0):
+        raise agent.urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {"x-request-id": "req-safe", "retry-after": "0"}, io.BytesIO(body))
+    agent.urllib.request.urlopen = fail
+    try:
+        with caplog.at_level(logging.WARNING, logger=agent.__name__):
+            result = agent.chat(con, "safe-error", "What is our registration count?", "2025-04-20")
+        assert result["provider"] == "rules"
+        assert "status=401" in caplog.text and "invalid_api_key" in caplog.text
+        assert secret not in caplog.text and "What is our registration count?" not in caplog.text
+    finally:
+        agent.urllib.request.urlopen = original
+        del os.environ["GROQ_API_KEY"]
+
+
+def test_groq_rate_limit_is_logged_with_retry_after(caplog):
+    os.environ["GROQ_API_KEY"] = "gsk_test_do_not_log"
+    original = agent.urllib.request.urlopen
+    def fail(req, timeout=0):
+        raise agent.urllib.error.HTTPError(req.full_url, 429, "Too Many Requests",
+                                           {"retry-after": "3", "x-request-id": "req-rate"},
+                                           io.BytesIO(b'{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded"}}'))
+    agent.urllib.request.urlopen = fail
+    try:
+        with caplog.at_level(logging.WARNING, logger=agent.__name__):
+            result = agent.chat(con, "rate-limit", "What is our registration count?", "2025-04-20")
+        assert result["provider"] == "rules"
+        assert "status=429" in caplog.text and "retry_after=3" in caplog.text
+        assert "gsk_test_do_not_log" not in caplog.text
+    finally:
+        agent.urllib.request.urlopen = original
+        del os.environ["GROQ_API_KEY"]
+
+
+def test_groq_timeout_is_logged_and_falls_back(caplog):
+    os.environ["GROQ_API_KEY"] = "gsk_test_do_not_log"
+    original = agent.urllib.request.urlopen
+    def timeout(req, timeout=0):
+        raise agent.urllib.error.URLError(socket.timeout("private timeout detail"))
+    agent.urllib.request.urlopen = timeout
+    try:
+        with caplog.at_level(logging.WARNING, logger=agent.__name__):
+            result = agent.chat(con, "timeout", "How many registrations?", "2025-04-20")
+        assert result["provider"] == "rules"
+        assert "failure=timeout" in caplog.text
+        assert "gsk_test_do_not_log" not in caplog.text
+        assert "How many registrations?" not in caplog.text
+    finally:
+        agent.urllib.request.urlopen = original
+        del os.environ["GROQ_API_KEY"]
 
 if __name__ == "__main__":
     for k, f in list(globals().items()):
